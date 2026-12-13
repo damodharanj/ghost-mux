@@ -18,75 +18,27 @@ permissions:
 
 jobs:
   build:
-    name: Build & Test (${{ matrix.os }})
+    name: Build & Test Server (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            artifact_name: ghost-mux-linux-x86_64.tar.gz
+            artifact_name: ghost-mux-server-linux-x86_64.tar.gz
           - os: macos-latest
-            artifact_name: ghost-mux-macos-arm64.zip
+            artifact_name: ghost-mux-server-macos-arm64.tar.gz
 
     env:
       RUST_BACKTRACE: "1"
+      RUSTUP_TOOLCHAIN: "stable"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Configure Git Safe Directory
-        run: |
-          git config --global --add safe.directory "*"
-
-      - name: Setup patches
-        run: |
-          chmod +x tools/setup-patches.sh
-          ./tools/setup-patches.sh
-
-      - name: Install Linux system dependencies
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            libssl-dev \
-            pkg-config \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libvulkan1 \
-            mesa-vulkan-drivers \
-            patchelf \
-            libc++-dev \
-            libc++abi-dev
-
-      - name: Cache Zig toolchain
-        id: cache-zig
-        uses: actions/cache@v4
-        with:
-          path: .tools/zig
-          key: v2-${{ runner.os }}-${{ runner.arch }}-zig-${{ hashFiles('tools/linux/ensure-zig.sh') }}
-
-      - name: Install Zig toolchain
-        run: |
-          chmod +x tools/linux/ensure-zig.sh
-          ./tools/linux/ensure-zig.sh
-          chmod -R +x .tools/zig || true
-          echo "$(pwd)/.tools/zig/toolchain" >> $GITHUB_PATH
-          echo "ZIG=$(pwd)/.tools/zig/toolchain/zig" >> $GITHUB_ENV
-
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
@@ -94,43 +46,30 @@ jobs:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+            target/
+          key: ${{ runner.os }}-${{ runner.arch }}-server-cargo-${{ hashFiles('ghost-mux-server/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-server-cargo-
 
-      - name: Build production bundle
+      - name: Build ghost-mux-server
         run: |
-          set -x
-          if [ "${{ matrix.os }}" = "macos-latest" ]; then
-            export MACOSX_DEPLOYMENT_TARGET="11.0"
-            chmod +x tools/macos/build-production.sh
-            ./tools/macos/build-production.sh
-          else
-            chmod +x tools/linux/build-production.sh
-            ./tools/linux/build-production.sh
-          fi
+          cargo build --release --manifest-path ghost-mux-server/Cargo.toml --target-dir target
 
-      - name: Cargo test
+      - name: Test ghost-mux-server
         run: |
-          cargo test --manifest-path ghost-mux-server/Cargo.toml --target-dir target --verbose -- --test-threads=1
+          cargo test --manifest-path ghost-mux-server/Cargo.toml --target-dir target -- --test-threads=1
 
-      - name: Package bundle (Linux)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Package binary
         run: |
-          cd dist
-          tar -czf ../ghost-mux-linux-x86_64.tar.gz ghost-mux
-
-      - name: Package bundle (macOS)
-        if: matrix.os == 'macos-latest'
-        run: |
-          cd dist
-          zip -r ../ghost-mux-macos-arm64.zip Ghost-mux.app
+          mkdir -p dist
+          cp target/release/ghost-mux-server dist/ghost-mux-server
+          chmod +x dist/ghost-mux-server
+          tar -czf "${{ matrix.artifact_name }}" -C dist ghost-mux-server
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ghost-mux-${{ matrix.os }}
+          name: ghost-mux-server-${{ matrix.os }}
           path: ${{ matrix.artifact_name }}
           if-no-files-found: error
 
@@ -147,13 +86,13 @@ jobs:
       - name: Extract version
         id: get_version
         run: |
-          VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d '"' -f2)
+          VERSION=$(grep '^version =' ghost-mux-server/Cargo.toml | head -n1 | cut -d '"' -f2)
           echo "version=$VERSION" >> $GITHUB_OUTPUT
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: ghost-mux-*
+          pattern: ghost-mux-server-*
           path: dist-release
           merge-multiple: true
 

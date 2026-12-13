@@ -12,10 +12,6 @@ use serde_json::Value;
 
 // PTY dependencies
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
-use libghostty_vt::{
-    render::{CellIterator, RowIterator},
-    RenderState, Terminal, TerminalOptions,
-};
 
 
 // --- Constants ---
@@ -35,23 +31,11 @@ fn normalize_event(raw: &str) -> &'static str {
 
 // --- Struct definitions ---
 
-// Wrapper to satisfy thread-safety Send/Sync requirements for the underlying C/Zig terminal emulator objects
-struct TerminalEmulator {
-    terminal: Terminal<'static, 'static>,
-    render_state: RenderState<'static>,
-    row_iter: RowIterator<'static>,
-    cell_iter: CellIterator<'static>,
-}
-
-unsafe impl Send for TerminalEmulator {}
-unsafe impl Sync for TerminalEmulator {}
-
-// Represents an active PTY process and terminal emulator session
+// Represents an active PTY process session
 struct PtySession {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pty_master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     output_buffer: Arc<Mutex<Vec<u8>>>,
-    emulator: Arc<Mutex<TerminalEmulator>>,
     cols: usize,
     rows: usize,
     running_agent: Option<String>,
@@ -502,29 +486,10 @@ impl ServerState {
                 let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
                 let pty_master = Arc::new(Mutex::new(pair.master));
 
-                let terminal = Terminal::new(TerminalOptions {
-                    cols: cols as u16,
-                    rows: rows as u16,
-                    max_scrollback: 5000,
-                })
-                .map_err(|e| e.to_string())?;
-
-                let render_state = RenderState::new().map_err(|e| e.to_string())?;
-                let row_iter = RowIterator::new().map_err(|e| e.to_string())?;
-                let cell_iter = CellIterator::new().map_err(|e| e.to_string())?;
-
-                let emulator = Arc::new(Mutex::new(TerminalEmulator {
-                    terminal,
-                    render_state,
-                    row_iter,
-                    cell_iter,
-                }));
-
                 let output_buffer = Arc::new(Mutex::new(Vec::new()));
 
                 // PTY reader thread
                 let output_buffer_clone = output_buffer.clone();
-                let emulator_clone = emulator.clone();
                 thread::spawn(move || {
                     let _child = child;
                     let mut buf = [0u8; 4096];
@@ -534,7 +499,6 @@ impl ServerState {
                             Ok(n) => {
                                 let bytes = &buf[..n];
                                 output_buffer_clone.lock().unwrap().extend_from_slice(bytes);
-                                emulator_clone.lock().unwrap().terminal.vt_write(bytes);
                             }
                         }
                     }
@@ -545,7 +509,6 @@ impl ServerState {
                     writer,
                     pty_master,
                     output_buffer,
-                    emulator,
                     cols,
                     rows,
                     running_agent: None,
@@ -580,51 +543,6 @@ impl ServerState {
                     "last_event": pty.last_event
                 }))
             }
-            "pty.get_screen" => {
-                let pty_id = params.get("pty_id").and_then(|p| p.as_str()).ok_or("Missing pty_id")?;
-                let ptys = self.ptys.lock().unwrap();
-                let pty = ptys.get(pty_id).ok_or("PTY session not found")?;
-
-                let em = &mut *pty.emulator.lock().unwrap();
-                let snap = em.render_state.update(&em.terminal).map_err(|e| e.to_string())?;
-                let mut row_it = em.row_iter.update(&snap).map_err(|e| e.to_string())?;
-                
-                let mut rows_list = Vec::new();
-                while let Some(row) = row_it.next() {
-                    let mut cell_it = em.cell_iter.update(row).map_err(|e| e.to_string())?;
-                    let mut row_str = String::new();
-                    while let Some(cell) = cell_it.next() {
-                        let grapheme_len = cell.graphemes_len().unwrap_or(0);
-                        let ch = if grapheme_len > 0 {
-                            cell.graphemes()
-                                .ok()
-                                .and_then(|g| g.into_iter().next())
-                                .unwrap_or(' ')
-                        } else {
-                            ' '
-                        };
-                        row_str.push(ch);
-                    }
-                    if row_str.len() < pty.cols {
-                        row_str.extend(std::iter::repeat(' ').take(pty.cols - row_str.len()));
-                    }
-                    rows_list.push(row_str);
-                }
-
-                let cursor_viewport = snap.cursor_viewport().ok().flatten();
-                let cursor_x = cursor_viewport.map(|cv| cv.x as usize).unwrap_or(0);
-                let cursor_y = cursor_viewport.map(|cv| cv.y as usize).unwrap_or(0);
-
-                Ok(serde_json::json!({
-                    "rows": rows_list,
-                    "cursor_x": cursor_x,
-                    "cursor_y": cursor_y,
-                    "cols": pty.cols,
-                    "rows_count": pty.rows,
-                    "running_agent": pty.running_agent,
-                    "last_event": pty.last_event,
-                }))
-            }
             "pty.resize" => {
                 let pty_id = params.get("pty_id").and_then(|p| p.as_str()).ok_or("Missing pty_id")?;
                 let cols = params.get("cols").and_then(|c| c.as_u64()).ok_or("Missing cols")? as usize;
@@ -639,7 +557,6 @@ impl ServerState {
                     pixel_height: 0,
                 }).map_err(|e| e.to_string())?;
 
-                let _ = pty.emulator.lock().unwrap().terminal.resize(cols as u16, rows as u16, 0, 0);
                 pty.cols = cols;
                 pty.rows = rows;
                 Ok(serde_json::json!({ "success": true }))
@@ -1390,32 +1307,25 @@ mod tests {
         }));
         assert_eq!(write_res.get("status").unwrap().as_str().unwrap(), "success");
 
-        // 3. Poll screen content until command output appears or timeout
+        // 3. Poll PTY output until command output appears or timeout
         let mut found = false;
-        let mut last_rows = Vec::new();
+        let mut accumulated = String::new();
         for _ in 0..30 {
-            let screen_res = post_rpc(port, "pty.get_screen", serde_json::json!({
+            let read_res = post_rpc(port, "pty.read", serde_json::json!({
                 "pty_id": pty_id
             }));
-            if screen_res.get("status").and_then(|s| s.as_str()) == Some("success") {
-                if let Some(rows) = screen_res.get("result").and_then(|r| r.get("rows")).and_then(|r| r.as_array()) {
-                    last_rows = rows.clone();
-                    for row in rows {
-                        if let Some(row_str) = row.as_str() {
-                            if row_str.contains("headless") {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                    if found {
+            if read_res.get("status").and_then(|s| s.as_str()) == Some("success") {
+                if let Some(output) = read_res.get("result").and_then(|r| r.get("output")).and_then(|o| o.as_str()) {
+                    accumulated.push_str(output);
+                    if accumulated.contains("headless") {
+                        found = true;
                         break;
                     }
                 }
             }
             thread::sleep(Duration::from_millis(100));
         }
-        assert!(found, "PTY screen did not contain word 'headless'. Entire screen: {:?}", last_rows);
+        assert!(found, "PTY output did not contain word 'headless'. Output: {:?}", accumulated);
 
         // 4. Test agent hook triggering
         let hook_request = format!(
@@ -1439,11 +1349,11 @@ mod tests {
         stream.read_to_string(&mut hook_res).unwrap();
         assert!(hook_res.contains("200 OK"));
 
-        // Query screen again and verify the agent status is active
-        let screen_res_2 = post_rpc(port, "pty.get_screen", serde_json::json!({
+        // Read again and verify the agent status is active
+        let read_res_2 = post_rpc(port, "pty.read", serde_json::json!({
             "pty_id": pty_id
         }));
-        let running_agent = screen_res_2.get("result").unwrap().get("running_agent");
+        let running_agent = read_res_2.get("result").unwrap().get("running_agent");
         assert_eq!(running_agent.unwrap().as_str().unwrap(), "ActiveAgent");
 
         // 5. Close PTY
