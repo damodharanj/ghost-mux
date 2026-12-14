@@ -111,13 +111,107 @@ function getAllLeaves(node, list = []) {
 // Global Terminal Instances Registry
 const activeTerminals = {};
 
+// Convert a single character or escape sequence with sticky CTRL / ALT modifiers
+function applyTerminalModifiers(data, ctrl, alt) {
+  let out = data;
+  if (ctrl) {
+    if (out.length === 1) {
+      const code = out.charCodeAt(0);
+      if (code >= 64 && code <= 95) {
+        out = String.fromCharCode(code - 64);
+      } else if (code >= 97 && code <= 122) {
+        out = String.fromCharCode(code - 96);
+      } else if (out === ' ') {
+        out = '\x00';
+      } else if (out === '/') {
+        out = '\x1f';
+      } else if (out === '-') {
+        out = '\x1f';
+      }
+    } else if (out === '\x1b[A') {
+      out = '\x1b[1;5A';
+    } else if (out === '\x1b[B') {
+      out = '\x1b[1;5B';
+    } else if (out === '\x1b[C') {
+      out = '\x1b[1;5C';
+    } else if (out === '\x1b[D') {
+      out = '\x1b[1;5D';
+    }
+  }
+  if (alt && out.length > 0) {
+    out = '\x1b' + out;
+  }
+  return out;
+}
+
+const EXTRA_SPECIAL_KEYS = [
+  { label: '/', value: '/' },
+  { label: '-', value: '-' },
+  { label: '|', value: '|' },
+  { label: '~', value: '~' },
+  { label: '_', value: '_' },
+  { label: 'HOME', value: '\x1b[H', wide: true },
+  { label: 'END', value: '\x1b[F', wide: true },
+  { label: 'PGUP', value: '\x1b[5~', wide: true },
+  { label: 'PGDN', value: '\x1b[6~', wide: true },
+  { label: '$', value: '$' },
+  { label: '&', value: '&' },
+  { label: '*', value: '*' },
+  { label: ';', value: ';' },
+  { label: ':', value: ':' },
+  { label: "'", value: "'" },
+  { label: '"', value: '"' },
+  { label: '`', value: '`' },
+  { label: '\\', value: '\\' },
+  { label: '(', value: '(' },
+  { label: ')', value: ')' },
+  { label: '[', value: '[' },
+  { label: ']', value: ']' },
+  { label: '{', value: '{' },
+  { label: '}', value: '}' },
+  { label: '<', value: '<' },
+  { label: '>', value: '>' },
+  { label: '=', value: '=' },
+  { label: '+', value: '+' },
+  { label: '!', value: '!' },
+  { label: '?', value: '?' },
+  { label: '#', value: '#' },
+  { label: '@', value: '@' },
+  { label: '%', value: '%' },
+  { label: '^', value: '^' },
+];
+
 // --- Workspace State Context ---
 const WorkspaceContext = createContext(null);
 
 // --- Component: Terminal Tab ---
 function TerminalTab({ ptyId }) {
   const containerRef = useRef(null);
-  const { serverUrl, isConnected, onPtyEvent } = useContext(WorkspaceContext);
+  const { serverUrl, isConnected, onPtyEvent, isMobile } = useContext(WorkspaceContext);
+  const [ctrlActive, setCtrlActive] = useState(false);
+  const [altActive, setAltActive] = useState(false);
+  const [symbolsOpen, setSymbolsOpen] = useState(true);
+  const [barVisible, setBarVisible] = useState(() => Boolean(isMobile));
+  const modifiersRef = useRef({ ctrl: false, alt: false });
+  const resetModifiersRef = useRef(() => {});
+
+  useEffect(() => {
+    modifiersRef.current = { ctrl: ctrlActive, alt: altActive };
+  }, [ctrlActive, altActive]);
+
+  useEffect(() => {
+    resetModifiersRef.current = () => {
+      modifiersRef.current = { ctrl: false, alt: false };
+      setCtrlActive(false);
+      setAltActive(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isMobile) {
+      setBarVisible(true);
+    }
+  }, [isMobile]);
 
   useEffect(() => {
     if (!ptyId) return;
@@ -127,7 +221,7 @@ function TerminalTab({ ptyId }) {
       const term = new Terminal({
         cursorBlink: true,
         fontFamily: 'Fira Code, Menlo, Monaco, monospace',
-        fontSize: 12.5,
+        fontSize: window.innerWidth <= 768 ? 12 : 12.5,
         lineHeight: 1.2,
         theme: {
           background: '#1e1f22',
@@ -162,6 +256,21 @@ function TerminalTab({ ptyId }) {
         return `${wsUrl}/ws?pty_id=${id}`;
       };
 
+      const sendRaw = (payload) => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(payload);
+        } else {
+          fetch(`${serverUrl}/api`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              method: 'pty.write',
+              params: { pty_id: ptyId, input: payload }
+            })
+          }).catch(err => console.error("PTY Write failed", err));
+        }
+      };
+
       const connectWs = () => {
         if (!shouldReconnect) return;
         const wsUrl = getWebSocketUrl(ptyId);
@@ -173,8 +282,8 @@ function TerminalTab({ ptyId }) {
             if (data.output) {
               term.write(data.output);
             }
-            if (onPtyEvent) {
-              onPtyEvent(ptyId, data.running_agent, data.last_event);
+            if (session.onPtyEvent) {
+              session.onPtyEvent(ptyId, data.running_agent, data.last_event);
             }
           } catch (e) {
             console.error("Failed to parse WebSocket message:", e);
@@ -196,34 +305,25 @@ function TerminalTab({ ptyId }) {
       connectWs();
 
       term.onData((data) => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(data);
-        } else if (isConnected) {
-          fetch(`${serverUrl}/api`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              method: 'pty.write',
-              params: { pty_id: ptyId, input: data }
-            })
-          }).catch(err => console.error("PTY Write failed", err));
+        let out = data;
+        if (session.transformInput) {
+          out = session.transformInput(data);
         }
+        sendRaw(out);
       });
 
       let resizeTimeout;
       term.onResize((size) => {
         clearTimeout(resizeTimeout);
         resizeTimeout = setTimeout(() => {
-          if (isConnected) {
-            fetch(`${serverUrl}/api`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                method: 'pty.resize',
-                params: { pty_id: ptyId, cols: size.cols, rows: size.rows }
-              })
-            }).catch(err => console.error("PTY Resize failed", err));
-          }
+          fetch(`${serverUrl}/api`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              method: 'pty.resize',
+              params: { pty_id: ptyId, cols: size.cols, rows: size.rows }
+            })
+          }).catch(err => console.error("PTY Resize failed", err));
         }, 150);
       });
 
@@ -231,6 +331,9 @@ function TerminalTab({ ptyId }) {
         term,
         fitAddon,
         container: terminalContainer,
+        sendRaw,
+        onPtyEvent,
+        transformInput: null,
         close: () => {
           shouldReconnect = false;
           clearTimeout(reconnectTimeout);
@@ -241,6 +344,15 @@ function TerminalTab({ ptyId }) {
 
       activeTerminals[ptyId] = session;
     }
+
+    session.onPtyEvent = onPtyEvent;
+    session.transformInput = (data) => {
+      const { ctrl, alt } = modifiersRef.current;
+      if (!ctrl && !alt) return data;
+      const out = applyTerminalModifiers(data, ctrl, alt);
+      resetModifiersRef.current();
+      return out;
+    };
 
     const container = containerRef.current;
     if (container) {
@@ -272,7 +384,138 @@ function TerminalTab({ ptyId }) {
     };
   }, [ptyId, serverUrl, isConnected]);
 
-  return <div ref={containerRef} style={{ width: '100%', height: '100%', overflow: 'hidden' }} />;
+  // Refit terminal when extra keys bar visibility changes
+  useEffect(() => {
+    const session = ptyId ? activeTerminals[ptyId] : null;
+    if (!session) return;
+    const raf = requestAnimationFrame(() => {
+      try {
+        session.fitAddon.fit();
+      } catch (e) {}
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [barVisible, symbolsOpen, ptyId]);
+
+  const sendKey = (e, rawValue) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const session = ptyId ? activeTerminals[ptyId] : null;
+    if (!session) return;
+    const { ctrl, alt } = modifiersRef.current;
+    const payload = (ctrl || alt) ? applyTerminalModifiers(rawValue, ctrl, alt) : rawValue;
+    if (ctrl || alt) {
+      resetModifiersRef.current();
+    }
+    session.sendRaw(payload);
+    session.term.focus();
+  };
+
+  const toggleModifier = (e, mod) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (mod === 'ctrl') {
+      setCtrlActive(prev => !prev);
+    } else {
+      setAltActive(prev => !prev);
+    }
+    const session = ptyId ? activeTerminals[ptyId] : null;
+    if (session) session.term.focus();
+  };
+
+  if (!ptyId) {
+    return (
+      <div className="sessions-placeholder">
+        Spawning terminal session...
+      </div>
+    );
+  }
+
+  return (
+    <div className="terminal-wrapper">
+      <div ref={containerRef} className="terminal-viewport" />
+      {barVisible ? (
+        <div className="termux-keys-bar" role="toolbar" aria-label="Terminal extra keys">
+          {symbolsOpen && (
+            <div className="termux-keys-row termux-keys-scroll">
+              {EXTRA_SPECIAL_KEYS.map((key) => (
+                <button
+                  key={key.label}
+                  type="button"
+                  className={`termux-key ${key.wide ? 'termux-key-wide' : ''}`}
+                  onPointerDown={(e) => sendKey(e, key.value)}
+                >
+                  {key.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="termux-keys-row termux-keys-primary">
+            <button type="button" className="termux-key" onPointerDown={(e) => sendKey(e, '\x1b')}>ESC</button>
+            <button type="button" className="termux-key" onPointerDown={(e) => sendKey(e, '\t')}>TAB</button>
+            <button
+              type="button"
+              className={`termux-key termux-key-mod ${ctrlActive ? 'active' : ''}`}
+              aria-pressed={ctrlActive}
+              onPointerDown={(e) => toggleModifier(e, 'ctrl')}
+            >
+              CTRL
+            </button>
+            <button
+              type="button"
+              className={`termux-key termux-key-mod ${altActive ? 'active' : ''}`}
+              aria-pressed={altActive}
+              onPointerDown={(e) => toggleModifier(e, 'alt')}
+            >
+              ALT
+            </button>
+            <button type="button" className="termux-key termux-key-arrow" aria-label="Left arrow" onPointerDown={(e) => sendKey(e, '\x1b[D')}>←</button>
+            <button type="button" className="termux-key termux-key-arrow" aria-label="Down arrow" onPointerDown={(e) => sendKey(e, '\x1b[B')}>↓</button>
+            <button type="button" className="termux-key termux-key-arrow" aria-label="Up arrow" onPointerDown={(e) => sendKey(e, '\x1b[A')}>↑</button>
+            <button type="button" className="termux-key termux-key-arrow" aria-label="Right arrow" onPointerDown={(e) => sendKey(e, '\x1b[C')}>→</button>
+            <button
+              type="button"
+              className={`termux-key termux-key-toggle ${symbolsOpen ? 'active' : ''}`}
+              title={symbolsOpen ? 'Hide special symbols' : 'Show special symbols'}
+              aria-label="Toggle special symbols row"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setSymbolsOpen(prev => !prev);
+                const session = activeTerminals[ptyId];
+                if (session) session.term.focus();
+              }}
+            >
+              {symbolsOpen ? '▾' : 'SYM'}
+            </button>
+            {!isMobile && (
+              <button
+                type="button"
+                className="termux-key termux-key-dismiss"
+                title="Hide keys toolbar"
+                aria-label="Hide keys toolbar"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setBarVisible(false);
+                }}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="termux-keys-fab"
+          title="Show extra keys toolbar"
+          onClick={() => setBarVisible(true)}
+        >
+          ⌨ Keys
+        </button>
+      )}
+    </div>
+  );
 }
 
 // --- Component: Editor Tab ---
@@ -1039,11 +1282,34 @@ function App() {
 
   // Mobile layout state
   const [width, setWidth] = useState(window.innerWidth);
+  const [mobileAddMenuOpen, setMobileAddMenuOpen] = useState(false);
 
   useEffect(() => {
     const handleResize = () => setWidth(window.innerWidth);
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  // Track visualViewport height so soft keyboard doesn't obscure terminal / extra-keys bar
+  useEffect(() => {
+    const updateViewportHeight = () => {
+      const vv = window.visualViewport;
+      const h = vv ? vv.height : window.innerHeight;
+      document.documentElement.style.setProperty('--app-height', `${h}px`);
+    };
+    updateViewportHeight();
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', updateViewportHeight);
+      window.visualViewport.addEventListener('scroll', updateViewportHeight);
+    }
+    window.addEventListener('resize', updateViewportHeight);
+    return () => {
+      if (window.visualViewport) {
+        window.visualViewport.removeEventListener('resize', updateViewportHeight);
+        window.visualViewport.removeEventListener('scroll', updateViewportHeight);
+      }
+      window.removeEventListener('resize', updateViewportHeight);
+    };
   }, []);
 
   const isMobile = width <= 768;
@@ -1609,22 +1875,46 @@ function App() {
     activePanelId,
     setActivePanelId,
     activeWorkspacePath,
-    activeWorkspaceName
+    activeWorkspaceName,
+    isMobile
   };
 
-  // Mobile Workspace render elements
+  // Mobile Workspace render elements — flatten ALL tabs across ALL leaves so every tab is visible
   const leaves = rootNode ? getAllLeaves(rootNode) : [];
+  const allMobileTabs = leaves.flatMap(leaf =>
+    leaf.tabs.map((tab, tabIndex) => ({
+      leafId: leaf.id,
+      tabIndex,
+      tab,
+      isActive: leaf.id === activeMobileNodeId && leaf.activeTabIndex === tabIndex,
+      key: `${leaf.id}-${tab.id}`
+    }))
+  );
   let activeMobileLeaf = leaves.find(l => l.id === activeMobileNodeId);
   if (leaves.length > 0 && !activeMobileLeaf) {
     activeMobileLeaf = leaves[0];
   }
   const activeMobileTab = activeMobileLeaf ? activeMobileLeaf.tabs[activeMobileLeaf.activeTabIndex] : null;
+  const activeMobileTargetId = activeMobileLeaf ? activeMobileLeaf.id : activePanelId;
 
   const activeSessions = sessions.filter(s => s.cwd === activeWorkspacePath);
 
+  const getTabIcon = (type) => {
+    switch (type) {
+      case 'terminal': return '>_';
+      case 'editor': return '✎';
+      case 'diff': return '±';
+      case 'explorer': return '▤';
+      case 'git': return '⎇';
+      case 'browser': return '◎';
+      case 'diagnostics': return '⚠';
+      default: return '•';
+    }
+  };
+
   return (
     <WorkspaceContext.Provider value={contextValue}>
-      <div className={`app-container ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`} key={layoutTrigger}>
+      <div className={`app-container ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
         {/* Top brand header bar */}
         <header className="app-header">
           <div className="brand">
@@ -1670,8 +1960,8 @@ function App() {
 
             {/* Topbar Spawn Terminal fallback */}
             {isConnected && (
-              <button className="btn btn-accent" onClick={spawnRootTerminal}>
-                Spawn Terminal
+              <button className="btn btn-accent header-spawn-btn" onClick={spawnRootTerminal} title="Spawn Terminal">
+                {isMobile ? '+ Term' : 'Spawn Terminal'}
               </button>
             )}
           </div>
@@ -1839,57 +2129,144 @@ function App() {
                 </div>
               </div>
             ) : isMobile ? (
-              // Mobile responsive tabbed panel view
-              <div className="mobile-workspace-wrapper" style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
-                <div className="mobile-tab-bar" style={{ display: 'flex', overflowX: 'auto', borderBottom: '1px solid var(--border)', backgroundColor: 'var(--secondary)' }}>
-                  {leaves.map(leaf => {
-                    const leafActiveTab = leaf.tabs[leaf.activeTabIndex];
-                    const activePtyId = leafActiveTab && leafActiveTab.type === 'terminal' ? leafActiveTab.data.ptyId : null;
-                    const statusObj = activePtyId ? ptyStatus[activePtyId] || {} : {};
-                    const runningAgent = statusObj.runningAgent;
-                    const lastEvent = statusObj.lastEvent;
+              // Mobile responsive tabbed panel view showing ALL tabs across ALL panels
+              <div className="mobile-workspace-wrapper">
+                <div className="mobile-tab-bar-wrap">
+                  <div className="mobile-tab-bar" role="tablist" aria-label="Workspace tabs">
+                    {allMobileTabs.map(({ leafId, tabIndex, tab, isActive, key }) => {
+                      const activePtyId = tab.type === 'terminal' ? tab.data.ptyId : null;
+                      const statusObj = activePtyId ? ptyStatus[activePtyId] || {} : {};
+                      const runningAgent = statusObj.runningAgent;
+                      const lastEvent = statusObj.lastEvent;
 
-                    return (
-                      <div
-                        key={leaf.id}
-                        className={`mobile-tab ${leaf.id === activeMobileNodeId ? 'active' : ''}`}
-                        onClick={() => setActiveMobileNodeId(leaf.id)}
-                        style={{ display: 'flex', alignItems: 'center', padding: '8px 12px', borderRight: '1px solid var(--border)', cursor: 'pointer', whiteSpace: 'nowrap' }}
-                      >
-                        <span>{leafActiveTab ? leafActiveTab.title : `Panel ${leaf.id}`}</span>
-                        {runningAgent && <span className="badge badge-primary" style={{ fontSize: '8px', padding: '1px 4px', marginLeft: '4px' }}>{runningAgent}</span>}
-                        {lastEvent && <span className="badge" style={{ backgroundColor: 'var(--muted)', fontSize: '8px', padding: '1px 4px', marginLeft: '4px' }}>{lastEvent}</span>}
-                        <button
-                          className="mobile-tab-close"
-                          onClick={(e) => { e.stopPropagation(); handleClosePanel(leaf.id); }}
-                          style={{ marginLeft: '8px', background: 'transparent', border: 'none', color: 'var(--muted-foreground)', cursor: 'pointer' }}
+                      return (
+                        <div
+                          key={key}
+                          role="tab"
+                          aria-selected={isActive}
+                          className={`mobile-tab ${isActive ? 'active' : ''}`}
+                          onClick={() => {
+                            setActiveMobileNodeId(leafId);
+                            setActivePanelId(leafId);
+                            handleTabChange(leafId, tabIndex);
+                          }}
                         >
-                          ✕
+                          <span className="mobile-tab-icon" aria-hidden="true">{getTabIcon(tab.type)}</span>
+                          <span className="mobile-tab-title">{tab.title}</span>
+                          {runningAgent && <span className="badge badge-primary mobile-tab-badge">{runningAgent}</span>}
+                          {lastEvent && <span className="badge mobile-tab-badge mobile-tab-badge-muted">{lastEvent}</span>}
+                          <button
+                            type="button"
+                            className="mobile-tab-close"
+                            aria-label={`Close ${tab.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCloseTab(leafId, tabIndex);
+                            }}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="mobile-tab-add-wrap">
+                    <button
+                      type="button"
+                      className="mobile-tab-add"
+                      aria-label="Add tab"
+                      aria-expanded={mobileAddMenuOpen}
+                      onClick={() => setMobileAddMenuOpen(prev => !prev)}
+                    >
+                      +
+                    </button>
+                  </div>
+                  {mobileAddMenuOpen && (
+                    <>
+                      <div className="mobile-sheet-backdrop" onClick={() => setMobileAddMenuOpen(false)} />
+                      <div className="mobile-add-tab-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="mobile-add-tab-item"
+                          onClick={() => {
+                            setMobileAddMenuOpen(false);
+                            if (activeMobileTargetId) {
+                              setActiveMobileNodeId(activeMobileTargetId);
+                              setActivePanelId(activeMobileTargetId);
+                              handleAddTab(activeMobileTargetId, 'terminal');
+                            } else {
+                              spawnRootTerminal();
+                            }
+                          }}
+                        >
+                          <span>&gt;_</span> Terminal
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="mobile-add-tab-item"
+                          onClick={() => {
+                            setMobileAddMenuOpen(false);
+                            if (activeMobileTargetId) {
+                              setActiveMobileNodeId(activeMobileTargetId);
+                              setActivePanelId(activeMobileTargetId);
+                              handleAddTab(activeMobileTargetId, 'explorer');
+                            }
+                          }}
+                        >
+                          <span>▤</span> Explorer
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="mobile-add-tab-item"
+                          onClick={() => {
+                            setMobileAddMenuOpen(false);
+                            if (activeMobileTargetId) {
+                              setActiveMobileNodeId(activeMobileTargetId);
+                              setActivePanelId(activeMobileTargetId);
+                              handleAddTab(activeMobileTargetId, 'git');
+                            }
+                          }}
+                        >
+                          <span>⎇</span> Git Status
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="mobile-add-tab-item"
+                          onClick={() => {
+                            setMobileAddMenuOpen(false);
+                            if (activeMobileTargetId) {
+                              setActiveMobileNodeId(activeMobileTargetId);
+                              setActivePanelId(activeMobileTargetId);
+                              handleAddTab(activeMobileTargetId, 'browser');
+                            }
+                          }}
+                        >
+                          <span>◎</span> Browser
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="mobile-add-tab-item"
+                          onClick={() => {
+                            setMobileAddMenuOpen(false);
+                            if (activeMobileTargetId) {
+                              setActiveMobileNodeId(activeMobileTargetId);
+                              setActivePanelId(activeMobileTargetId);
+                              handleAddTab(activeMobileTargetId, 'diagnostics');
+                            }
+                          }}
+                        >
+                          <span>⚠</span> Diagnostics
                         </button>
                       </div>
-                    );
-                  })}
-                  <button
-                    className="mobile-tab-add"
-                    onClick={async () => {
-                      try {
-                        const res = await callRpc('pty.spawn', { cwd: activeWorkspacePath || '.' });
-                        attachPtyToWorkspace(res.pty_id);
-                        const updated = rootNode ? getAllLeaves(rootNode) : [];
-                        const leafWithPty = updated.find(l => l.tabs.some(t => t.data.ptyId === res.pty_id));
-                        if (leafWithPty) {
-                          setActiveMobileNodeId(leafWithPty.id);
-                        }
-                      } catch (err) {
-                        alert(err.message);
-                      }
-                    }}
-                    style={{ padding: '8px 16px', background: 'transparent', border: 'none', borderRight: '1px solid var(--border)', color: 'var(--accent)', cursor: 'pointer', fontWeight: 'bold' }}
-                  >
-                    +
-                  </button>
+                    </>
+                  )}
                 </div>
-                <div className="panel-content" style={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
+                <div className="panel-content mobile-panel-content">
                   {activeMobileTab ? (
                     <TabContentRenderer
                       tab={activeMobileTab}
@@ -1897,7 +2274,7 @@ function App() {
                       onOpenFile={openFileInEditor}
                     />
                   ) : (
-                    <div className="sessions-placeholder">No active tabs. Click + to add.</div>
+                    <div className="sessions-placeholder">No active tabs. Tap + to add.</div>
                   )}
                 </div>
               </div>
