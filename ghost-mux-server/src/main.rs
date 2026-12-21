@@ -3,15 +3,23 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 
 use serde_json::Value;
 
 // PTY dependencies
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use portable_pty::CommandBuilder;
+
+#[path = "../../src/shell_process.rs"]
+mod shell_process;
+mod sessions;
+mod ws;
+
+use sessions::{EventBus, PtySession, SpawnOptions, HEARTBEAT};
 
 
 // --- Constants ---
@@ -30,18 +38,6 @@ fn normalize_event(raw: &str) -> &'static str {
 }
 
 // --- Struct definitions ---
-
-// Represents an active PTY process session
-struct PtySession {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    pty_master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    output_buffer: Arc<Mutex<Vec<u8>>>,
-    cols: usize,
-    rows: usize,
-    running_agent: Option<String>,
-    last_event: Option<String>,
-    cwd: String,
-}
 
 // Represents a language server workspace session
 struct LspSession {
@@ -258,12 +254,35 @@ impl WorkspacesConfig {
 
 // Global server context holding active states
 struct ServerState {
-    ptys: Mutex<HashMap<String, PtySession>>,
+    ptys: Mutex<HashMap<String, Arc<PtySession>>>,
     lsps: Mutex<HashMap<String, LspSession>>,
-    next_pty_id: std::sync::atomic::AtomicUsize,
+    next_pty_id: AtomicU64,
     next_lsp_id: std::sync::atomic::AtomicUsize,
+    /// WebSocket viewer ids; 0 is reserved for the `pty.resize` RPC.
+    next_viewer_id: AtomicU64,
     port: u16,
     workspaces: Mutex<WorkspacesConfig>,
+    /// Random per run and part of every PTY id, so a tab saved before a restart
+    /// can't attach to an unrelated new session that reused its number.
+    instance: String,
+    bus: Arc<EventBus>,
+}
+
+/// Five base-36 characters that differ between server runs.
+fn instance_tag() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ ((std::process::id() as u64) << 20);
+    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    (0..5)
+        .map(|_| {
+            let c = ALPHABET[(x % 36) as usize] as char;
+            x /= 36;
+            c
+        })
+        .collect()
 }
 
 impl ServerState {
@@ -271,11 +290,25 @@ impl ServerState {
         Self {
             ptys: Mutex::new(HashMap::new()),
             lsps: Mutex::new(HashMap::new()),
-            next_pty_id: std::sync::atomic::AtomicUsize::new(1),
+            next_pty_id: AtomicU64::new(1),
             next_lsp_id: std::sync::atomic::AtomicUsize::new(1),
+            next_viewer_id: AtomicU64::new(1),
             port,
             workspaces: Mutex::new(WorkspacesConfig::load()),
+            instance: instance_tag(),
+            bus: Arc::new(EventBus::new()),
         }
+    }
+
+    fn session(&self, pty_id: &str) -> Option<Arc<PtySession>> {
+        self.ptys.lock().unwrap().get(pty_id).cloned()
+    }
+
+    /// Every session, oldest first.
+    fn session_list(&self) -> Vec<Value> {
+        let mut sessions: Vec<Arc<PtySession>> = self.ptys.lock().unwrap().values().cloned().collect();
+        sessions.sort_by_key(|s| s.seq());
+        sessions.iter().map(|s| s.info()).collect()
     }
 
     fn execute_method(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -430,31 +463,19 @@ impl ServerState {
                 let cols = params.get("cols").and_then(|c| c.as_u64()).map(|c| c as usize).unwrap_or(DEFAULT_COLS);
                 let rows = params.get("rows").and_then(|r| r.as_u64()).map(|r| r as usize).unwrap_or(DEFAULT_ROWS);
 
-                let id = self.next_pty_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string();
+                let seq = self.next_pty_id.fetch_add(1, Ordering::SeqCst);
+                let id = format!("{}-{}", self.instance, seq);
 
-                let pty_system = native_pty_system();
-                let pair = pty_system
-                    .openpty(PtySize {
-                        rows: rows as u16,
-                        cols: cols as u16,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    })
-                    .map_err(|e| e.to_string())?;
-
-                let mut cmd = if let Some(ref args) = command_args {
-                    if args.is_empty() {
-                        CommandBuilder::new_default_prog()
-                    } else {
+                let mut cmd = match command_args {
+                    Some(ref args) if !args.is_empty() => {
                         let mut cb = CommandBuilder::new(&args[0]);
                         cb.args(&args[1..]);
                         cb
                     }
-                } else {
-                    CommandBuilder::new_default_prog()
+                    _ => CommandBuilder::new_default_prog(),
                 };
 
-                if let Some(ref dir) = cwd_str {
+                if let Some(dir) = cwd_str {
                     let path = Path::new(dir);
                     if path.exists() {
                         cmd.cwd(path);
@@ -463,6 +484,7 @@ impl ServerState {
 
                 // Setup Environment variables for Agent hook detection
                 cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
                 cmd.env("COLUMNS", cols.to_string());
                 cmd.env("LINES", rows.to_string());
                 cmd.env("GHOST_MUX_HOOK_URL", &format!("http://127.0.0.1:{}/hook/{}", self.port, id));
@@ -478,111 +500,56 @@ impl ServerState {
                     cmd.env("SUPERSET_HOME_DIR", &format!("{}/.ghost-mux", home));
                 }
 
-                let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
-                drop(pair.slave);
-
-                let writer_raw = pair.master.take_writer().map_err(|e| e.to_string())?;
-                let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(writer_raw));
-                let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-                let pty_master = Arc::new(Mutex::new(pair.master));
-
-                let output_buffer = Arc::new(Mutex::new(Vec::new()));
-
-                // PTY reader thread
-                let output_buffer_clone = output_buffer.clone();
-                thread::spawn(move || {
-                    let _child = child;
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match reader.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                let bytes = &buf[..n];
-                                output_buffer_clone.lock().unwrap().extend_from_slice(bytes);
-                            }
-                        }
-                    }
-                });
-
-                let cwd_val = cwd_str.unwrap_or(".").to_string();
-                let session = PtySession {
-                    writer,
-                    pty_master,
-                    output_buffer,
-                    cols,
-                    rows,
-                    running_agent: None,
-                    last_event: None,
-                    cwd: cwd_val,
-                };
-
+                let session = PtySession::spawn(
+                    SpawnOptions {
+                        id: id.clone(),
+                        seq,
+                        cmd,
+                        cols: cols.min(u16::MAX as usize) as u16,
+                        rows: rows.min(u16::MAX as usize) as u16,
+                        cwd: cwd_str.unwrap_or(".").to_string(),
+                    },
+                    self.bus.clone(),
+                )?;
                 self.ptys.lock().unwrap().insert(id.clone(), session);
+                self.bus.bump();
                 Ok(serde_json::json!({ "pty_id": id }))
             }
             "pty.write" => {
                 let pty_id = params.get("pty_id").and_then(|p| p.as_str()).ok_or("Missing pty_id")?;
                 let input = params.get("input").and_then(|i| i.as_str()).ok_or("Missing input")?;
-                
-                let ptys = self.ptys.lock().unwrap();
-                let pty = ptys.get(pty_id).ok_or("PTY session not found")?;
-                let mut w = pty.writer.lock().unwrap();
-                w.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
-                w.flush().map_err(|e| e.to_string())?;
+                let pty = self.session(pty_id).ok_or("PTY session not found")?;
+                pty.write_input(input.as_bytes().to_vec())?;
                 Ok(serde_json::json!({ "success": true }))
             }
             "pty.read" => {
                 let pty_id = params.get("pty_id").and_then(|p| p.as_str()).ok_or("Missing pty_id")?;
-                let ptys = self.ptys.lock().unwrap();
-                let pty = ptys.get(pty_id).ok_or("PTY session not found")?;
-                let mut buf = pty.output_buffer.lock().unwrap();
-                let output = String::from_utf8_lossy(&buf).into_owned();
-                buf.clear();
-                Ok(serde_json::json!({
-                    "output": output,
-                    "running_agent": pty.running_agent,
-                    "last_event": pty.last_event
-                }))
+                let since = params.get("since").and_then(|s| s.as_u64());
+                let pty = self.session(pty_id).ok_or("PTY session not found")?;
+                Ok(pty.read_rpc(since))
             }
             "pty.resize" => {
                 let pty_id = params.get("pty_id").and_then(|p| p.as_str()).ok_or("Missing pty_id")?;
-                let cols = params.get("cols").and_then(|c| c.as_u64()).ok_or("Missing cols")? as usize;
-                let rows = params.get("rows").and_then(|r| r.as_u64()).ok_or("Missing rows")? as usize;
-
-                let mut ptys = self.ptys.lock().unwrap();
-                let pty = ptys.get_mut(pty_id).ok_or("PTY session not found")?;
-                pty.pty_master.lock().unwrap().resize(PtySize {
-                    rows: rows as u16,
-                    cols: cols as u16,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                }).map_err(|e| e.to_string())?;
-
-                pty.cols = cols;
-                pty.rows = rows;
+                let cols = params.get("cols").and_then(|c| c.as_u64()).ok_or("Missing cols")?;
+                let rows = params.get("rows").and_then(|r| r.as_u64()).ok_or("Missing rows")?;
+                let pty = self.session(pty_id).ok_or("PTY session not found")?;
+                pty.resize_from_rpc(cols.min(u16::MAX as u64) as u16, rows.min(u16::MAX as u64) as u16)?;
                 Ok(serde_json::json!({ "success": true }))
             }
             "pty.close" => {
                 let pty_id = params.get("pty_id").and_then(|p| p.as_str()).ok_or("Missing pty_id")?;
-                let mut ptys = self.ptys.lock().unwrap();
-                if ptys.remove(pty_id).is_some() {
-                    Ok(serde_json::json!({ "success": true }))
-                } else {
-                    Err("PTY session not found".to_string())
+                let removed = self.ptys.lock().unwrap().remove(pty_id);
+                match removed {
+                    Some(session) => {
+                        session.terminate();
+                        self.bus.bump();
+                        Ok(serde_json::json!({ "success": true }))
+                    }
+                    None => Err("PTY session not found".to_string()),
                 }
             }
             "pty.list" => {
-                let ptys = self.ptys.lock().unwrap();
-                let list: Vec<Value> = ptys.iter().map(|(id, pty)| {
-                    serde_json::json!({
-                        "pty_id": id,
-                        "cols": pty.cols,
-                        "rows": pty.rows,
-                        "running_agent": pty.running_agent,
-                        "last_event": pty.last_event,
-                        "cwd": pty.cwd
-                    })
-                }).collect();
-                Ok(serde_json::json!({ "sessions": list }))
+                Ok(serde_json::json!({ "instance": self.instance, "sessions": self.session_list() }))
             }
 
             // --- Git Methods ---
@@ -800,17 +767,12 @@ fn handle_hook(path: &str, req_body: &str, server_state: &ServerState) -> Result
     let event_name = event.ok_or("Missing hook event type")?;
     let normalized = normalize_event(&event_name);
 
-    let mut ptys = server_state.ptys.lock().unwrap();
-    if let Some(pty) = ptys.get_mut(&pty_id) {
-        pty.last_event = Some(normalized.to_string());
-        if normalized == "Start" {
-            pty.running_agent = Some("ActiveAgent".to_string());
-        } else if normalized == "Stop" {
-            pty.running_agent = None;
+    match server_state.session(&pty_id) {
+        Some(pty) => {
+            pty.set_agent_event(normalized);
+            Ok(())
         }
-        Ok(())
-    } else {
-        Err(format!("PTY session {} not found for hook", pty_id))
+        None => Err(format!("PTY session {} not found for hook", pty_id)),
     }
 }
 
@@ -873,32 +835,37 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
     if is_get {
         let file_path = path.split('?').next().unwrap_or("/");
 
-        if file_path == "/ws" {
-            let pty_id = if let Some(query_idx) = path.find('?') {
-                let query = &path[query_idx + 1..];
-                query.split('&')
-                    .find(|pair| pair.starts_with("pty_id="))
-                    .and_then(|pair| pair.split('=').nth(1))
-                    .map(|val| val.to_string())
-            } else {
-                None
+        if file_path == "/ws" || file_path == "/events" {
+            let leftover = reader.buffer().to_vec();
+            let Some(key) = header_value(&headers, "sec-websocket-key") else {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 27\r\n\r\nExpected a WebSocket upgrade");
+                return;
+            };
+            let (conn, ws_reader) = match ws::accept(stream, &key, leftover) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("WebSocket handshake error: {}", e);
+                    return;
+                }
             };
 
-            if let Some(id) = pty_id {
-                let mut raw_headers = Vec::new();
-                for h in &headers {
-                    raw_headers.extend_from_slice(h.as_bytes());
+            if file_path == "/events" {
+                serve_events(conn, ws_reader, server_state);
+                return;
+            }
+
+            let pty_id = query_param(&path, "pty_id");
+            let since = query_param(&path, "since").and_then(|s| s.parse::<u64>().ok());
+            match pty_id.as_deref().and_then(|id| server_state.session(id)) {
+                Some(session) => {
+                    let viewer = server_state.next_viewer_id.fetch_add(1, Ordering::SeqCst);
+                    let instance = server_state.instance.clone();
+                    sessions::serve_terminal(conn, ws_reader, session, viewer, since, &instance);
                 }
-                raw_headers.extend_from_slice(b"\r\n");
-
-                let prefixed = PrefixedStream {
-                    prefix: std::io::Cursor::new(raw_headers),
-                    stream,
-                };
-
-                handle_websocket(prefixed, id, server_state);
-            } else {
-                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\nMissing pty_id parameter");
+                None => {
+                    let _ = conn.send_text(r#"{"type":"error","code":"not_found"}"#);
+                    conn.close(sessions::CLOSE_NOT_FOUND, "session not found");
+                }
             }
             return;
         }
@@ -1024,112 +991,67 @@ fn send_html_response(mut stream: TcpStream, status_code: u16, status_text: &str
     let _ = stream.write_all(response.as_bytes());
 }
 
-struct PrefixedStream {
-    prefix: std::io::Cursor<Vec<u8>>,
-    stream: TcpStream,
+/// Value of a request header, matched case-insensitively.
+fn header_value(headers: &[String], name: &str) -> Option<String> {
+    headers.iter().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+    })
 }
 
-impl std::io::Read for PrefixedStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.prefix.position() < self.prefix.get_ref().len() as u64 {
-            self.prefix.read(buf)
-        } else {
-            self.stream.read(buf)
+/// A query-string parameter of the request path (values here are plain ids and numbers).
+fn query_param(path: &str, name: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| value.to_string())
+    })
+}
+
+/// `/events`: sends the full session list whenever it changes, so every open tab
+/// sees sessions appear, end, or change agent state without polling.
+fn serve_events(conn: Arc<ws::WsConn>, mut reader: ws::WsReader, state: Arc<ServerState>) {
+    let bus = state.bus.clone();
+    let watch_conn = conn.clone();
+    let watch_bus = bus.clone();
+    let watcher = thread::spawn(move || {
+        while let Ok(message) = reader.next() {
+            if matches!(message, ws::Incoming::Close) {
+                break;
+            }
         }
-    }
-}
+        watch_conn.shutdown();
+        watch_bus.wake();
+    });
 
-impl std::io::Write for PrefixedStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
-    }
-}
-
-fn handle_websocket(prefixed: PrefixedStream, pty_id: String, server_state: Arc<ServerState>) {
-    let _ = prefixed.stream.set_read_timeout(Some(Duration::from_millis(20)));
-
-    let mut ws = match tungstenite::accept(prefixed) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("WebSocket handshake error: {:?}", e);
-            return;
-        }
-    };
-
-    let mut last_agent = None;
-    let mut last_event = None;
-
+    let mut seen: Option<u64> = None;
     loop {
-        let (output, running_agent, last_event_val) = {
-            let ptys = server_state.ptys.lock().unwrap();
-            if let Some(pty) = ptys.get(&pty_id) {
-                let mut buf = pty.output_buffer.lock().unwrap();
-                let out = String::from_utf8_lossy(&buf).into_owned();
-                buf.clear();
-                (out, pty.running_agent.clone(), pty.last_event.clone())
-            } else {
-                break;
-            }
+        let version = bus.version();
+        let message = if seen != Some(version) {
+            seen = Some(version);
+            serde_json::json!({
+                "type": "sessions",
+                "instance": state.instance,
+                "sessions": state.session_list(),
+            })
+            .to_string()
+        } else {
+            r#"{"type":"hb"}"#.to_string()
         };
-
-        let agent_changed = running_agent != last_agent;
-        let event_changed = last_event_val != last_event;
-        if !output.is_empty() || agent_changed || event_changed {
-            last_agent = running_agent.clone();
-            last_event = last_event_val.clone();
-
-            let payload = serde_json::json!({
-                "output": output,
-                "running_agent": last_agent,
-                "last_event": last_event
-            });
-            if let Ok(msg_str) = serde_json::to_string(&payload) {
-                if let Err(_) = ws.send(tungstenite::Message::Text(msg_str)) {
-                    break;
-                }
-            }
+        if conn.send_text(&message).is_err() {
+            break;
         }
-
-        match ws.read() {
-            Ok(msg) => {
-                match msg {
-                    tungstenite::Message::Text(text) => {
-                        let ptys = server_state.ptys.lock().unwrap();
-                        if let Some(pty) = ptys.get(&pty_id) {
-                            let mut w = pty.writer.lock().unwrap();
-                            let _ = w.write_all(text.as_bytes());
-                            let _ = w.flush();
-                        } else {
-                            break;
-                        }
-                    }
-                    tungstenite::Message::Binary(bin) => {
-                        let ptys = server_state.ptys.lock().unwrap();
-                        if let Some(pty) = ptys.get(&pty_id) {
-                            let mut w = pty.writer.lock().unwrap();
-                            let _ = w.write_all(&bin);
-                            let _ = w.flush();
-                        } else {
-                            break;
-                        }
-                    }
-                    tungstenite::Message::Close(_) => {
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            Err(tungstenite::Error::Io(ref err)) if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut => {
-                // Timeout expected, just loop
-            }
-            Err(_) => {
-                break;
-            }
+        let changed = bus.wait_for_change(version, HEARTBEAT, || conn.is_closed());
+        if conn.is_closed() {
+            break;
+        }
+        if changed != version {
+            // Let a burst of changes (spawn + attach + resize) settle into one update.
+            thread::sleep(Duration::from_millis(30));
         }
     }
+    conn.shutdown();
+    let _ = watcher.join();
 }
 
 
@@ -1418,5 +1340,307 @@ mod tests {
         assert!(!workspaces_3.iter().any(|w| w.get("path").unwrap().as_str().unwrap() == ws_path_str));
 
         let _ = fs::remove_dir_all(&temp_workspace_path);
+    }
+
+
+    // --- WebSocket streaming ---
+
+    /// A bare-bones WebSocket client, enough to exercise the server's framing.
+    struct TestWs {
+        stream: TcpStream,
+    }
+
+    impl TestWs {
+        fn connect(port: u16, path: &str) -> TestWs {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let request = format!(
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                path, port
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            assert!(head.starts_with("HTTP/1.1 101"), "handshake failed: {head}");
+            assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "bad accept key: {head}");
+            TestWs { stream }
+        }
+
+        fn send(&mut self, opcode: u8, payload: &[u8]) {
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut frame = vec![0x80 | opcode];
+            let len = payload.len();
+            if len < 126 {
+                frame.push(0x80 | len as u8);
+            } else {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            self.stream.write_all(&frame).unwrap();
+        }
+
+        fn send_json(&mut self, value: Value) {
+            self.send(0x1, value.to_string().as_bytes());
+        }
+
+        fn send_input(&mut self, input: &str) {
+            self.send(0x2, input.as_bytes());
+        }
+
+        fn recv(&mut self) -> (u8, Vec<u8>) {
+            let mut head = [0u8; 2];
+            self.stream.read_exact(&mut head).expect("timed out waiting for a frame");
+            let opcode = head[0] & 0x0f;
+            let mut len = (head[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                self.stream.read_exact(&mut ext).unwrap();
+                len = u16::from_be_bytes(ext) as usize;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                self.stream.read_exact(&mut ext).unwrap();
+                len = u64::from_be_bytes(ext) as usize;
+            }
+            let mut payload = vec![0u8; len];
+            self.stream.read_exact(&mut payload).unwrap();
+            (opcode, payload)
+        }
+
+        /// Next text message, skipping output frames.
+        fn recv_json(&mut self) -> Value {
+            loop {
+                let (opcode, payload) = self.recv();
+                match opcode {
+                    0x1 => return serde_json::from_slice(&payload).unwrap(),
+                    0x2 => continue,
+                    other => panic!("expected a text message, got opcode {other}"),
+                }
+            }
+        }
+
+        /// Next text message of the given type.
+        fn recv_type(&mut self, kind: &str) -> Value {
+            loop {
+                let msg = self.recv_json();
+                if msg["type"] == kind {
+                    return msg;
+                }
+            }
+        }
+
+        /// Output received until `needle` shows up, plus the bytes counted.
+        fn output_until(&mut self, needle: &str) -> (String, u64) {
+            let mut out = Vec::new();
+            loop {
+                let (opcode, payload) = self.recv();
+                match opcode {
+                    0x2 => {
+                        out.extend_from_slice(&payload);
+                        let text = String::from_utf8_lossy(&out).into_owned();
+                        if text.contains(needle) {
+                            return (text, out.len() as u64);
+                        }
+                    }
+                    0x8 => panic!("closed before {needle:?}: {:?}", String::from_utf8_lossy(&out)),
+                    _ => {}
+                }
+            }
+        }
+
+        /// Close code of the close frame that should come next (after any messages).
+        fn close_code(&mut self) -> u16 {
+            loop {
+                let (opcode, payload) = self.recv();
+                if opcode == 0x8 {
+                    return u16::from_be_bytes([payload[0], payload[1]]);
+                }
+            }
+        }
+    }
+
+    fn spawn_sh(port: u16, cols: u64, rows: u64) -> String {
+        let res = post_rpc(port, "pty.spawn", serde_json::json!({ "command": ["/bin/sh"], "cols": cols, "rows": rows }));
+        res["result"]["pty_id"].as_str().unwrap().to_string()
+    }
+
+    fn session_size(port: u16, pty_id: &str) -> (u64, u64) {
+        let list = post_rpc(port, "pty.list", serde_json::json!({}));
+        let entry = list["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["pty_id"] == pty_id)
+            .cloned()
+            .expect("session listed");
+        (entry["cols"].as_u64().unwrap(), entry["rows"].as_u64().unwrap())
+    }
+
+    fn wait_for_size(port: u16, pty_id: &str, expected: (u64, u64)) {
+        for _ in 0..100 {
+            if session_size(port, pty_id) == expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("size never became {:?}; is {:?}", expected, session_size(port, pty_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_every_viewer_gets_the_whole_stream() {
+        let port = spawn_test_server();
+        let pty_id = spawn_sh(port, 80, 24);
+
+        let mut a = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        let mut b = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        assert_eq!(a.recv_json()["type"], "hello");
+        assert_eq!(b.recv_json()["type"], "hello");
+
+        // The shell computes the marker, so the echoed command line doesn't match it.
+        a.send_input("echo multi-$((40+2))\n");
+        a.output_until("multi-42");
+        b.output_until("multi-42");
+
+        // The old drain-style RPC still sees it too: nobody takes output from anyone.
+        let read = post_rpc(port, "pty.read", serde_json::json!({ "pty_id": pty_id }));
+        assert!(read["result"]["output"].as_str().unwrap().contains("multi-42"));
+
+        // A viewer that joins later gets the history replayed.
+        let mut late = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        let hello = late.recv_json();
+        assert_eq!(hello["reset"], true);
+        assert_eq!(hello["offset"], 0);
+        late.output_until("multi-42");
+
+        post_rpc(port, "pty.close", serde_json::json!({ "pty_id": pty_id }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_reconnect_resumes_from_offset_without_repeats() {
+        let port = spawn_test_server();
+        let pty_id = spawn_sh(port, 80, 24);
+
+        let mut first = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        let hello = first.recv_json();
+        let start = hello["offset"].as_u64().unwrap();
+        first.send_input("echo first-$((1+1))\n");
+        let (_, received) = first.output_until("first-2");
+        let offset = start + received;
+        drop(first);
+
+        // Output produced while nobody is connected.
+        post_rpc(port, "pty.write", serde_json::json!({ "pty_id": pty_id, "input": "echo second-$((2+2))\n" }));
+
+        let mut resumed = TestWs::connect(port, &format!("/ws?pty_id={pty_id}&since={offset}"));
+        let hello = resumed.recv_json();
+        assert_eq!(hello["reset"], false);
+        assert_eq!(hello["offset"].as_u64().unwrap(), offset);
+        let (text, _) = resumed.output_until("second-4");
+        assert!(!text.contains("first-2"), "output before the offset was repeated: {text:?}");
+
+        // An offset the server never produced (e.g. from before a restart) starts over.
+        let mut stale = TestWs::connect(port, &format!("/ws?pty_id={pty_id}&since=999999999"));
+        let hello = stale.recv_json();
+        assert_eq!(hello["reset"], true);
+        assert_eq!(hello["offset"], 0);
+
+        post_rpc(port, "pty.close", serde_json::json!({ "pty_id": pty_id }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_size_follows_the_viewer_that_last_typed_or_focused() {
+        let port = spawn_test_server();
+        let pty_id = spawn_sh(port, 80, 24);
+        let mut desk = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        let mut phone = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        desk.recv_json();
+        phone.recv_json();
+
+        desk.send_json(serde_json::json!({ "type": "resize", "cols": 120, "rows": 40, "claim": true }));
+        wait_for_size(port, &pty_id, (120, 40));
+
+        // A viewer that isn't in use doesn't take the size away.
+        phone.send_json(serde_json::json!({ "type": "resize", "cols": 45, "rows": 20, "claim": false }));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(session_size(port, &pty_id), (120, 40));
+
+        // Focusing (or typing) does, and every viewer is told the new size.
+        phone.send_json(serde_json::json!({ "type": "focus" }));
+        wait_for_size(port, &pty_id, (45, 20));
+        loop {
+            let state = desk.recv_type("state");
+            if (state["cols"].as_u64(), state["rows"].as_u64()) == (Some(45), Some(20)) {
+                break;
+            }
+        }
+
+        desk.send_input(" ");
+        wait_for_size(port, &pty_id, (120, 40));
+
+        // The desktop app's RPC resize holds until a web viewer is used again.
+        post_rpc(port, "pty.resize", serde_json::json!({ "pty_id": pty_id, "cols": 90, "rows": 30 }));
+        wait_for_size(port, &pty_id, (90, 30));
+        phone.send_json(serde_json::json!({ "type": "resize", "cols": 46, "rows": 21, "claim": false }));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(session_size(port, &pty_id), (90, 30));
+
+        post_rpc(port, "pty.close", serde_json::json!({ "pty_id": pty_id }));
+    }
+
+    #[test]
+    fn test_unknown_session_is_reported_and_closed() {
+        let port = spawn_test_server();
+        let mut ws = TestWs::connect(port, "/ws?pty_id=nope-1");
+        let msg = ws.recv_json();
+        assert_eq!(msg["code"], "not_found");
+        assert_eq!(ws.close_code(), sessions::CLOSE_NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_close_and_exit_reach_viewers_and_the_event_feed() {
+        let port = spawn_test_server();
+        let mut events = TestWs::connect(port, "/events");
+        assert_eq!(events.recv_json()["type"], "sessions");
+
+        let pty_id = spawn_sh(port, 80, 24);
+        let listed = |msg: &Value, id: &str| {
+            msg["sessions"].as_array().unwrap().iter().any(|s| s["pty_id"] == id)
+        };
+        loop {
+            let msg = events.recv_type("sessions");
+            if listed(&msg, &pty_id) {
+                break;
+            }
+        }
+
+        let mut viewer = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        viewer.recv_json();
+        post_rpc(port, "pty.close", serde_json::json!({ "pty_id": pty_id }));
+        assert_eq!(viewer.close_code(), sessions::CLOSE_TERMINATED);
+        loop {
+            let msg = events.recv_type("sessions");
+            if !listed(&msg, &pty_id) {
+                break;
+            }
+        }
+
+        // A program that ends on its own: its output is still delivered, then `exit`.
+        let res = post_rpc(port, "pty.spawn", serde_json::json!({ "command": ["/bin/sh", "-c", "printf done-$((3+4))"] }));
+        let exiting = res["result"]["pty_id"].as_str().unwrap().to_string();
+        let mut viewer = TestWs::connect(port, &format!("/ws?pty_id={exiting}"));
+        viewer.recv_json();
+        viewer.output_until("done-7");
+        assert_eq!(viewer.recv_type("exit")["type"], "exit");
+        assert_eq!(viewer.close_code(), sessions::CLOSE_EXITED);
     }
 }

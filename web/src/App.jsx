@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef, useContext, createContext } from 'react';
-import { Terminal } from 'xterm';
-import { FitAddon } from 'xterm-addon-fit';
+import { createTerminalSession, shortPtyId, wsBaseUrl } from './terminalSession';
 
 // --- Workspace Layout tree node representation ---
 class LayoutNode {
@@ -54,7 +53,7 @@ function deserializeNode(obj) {
         node.tabs.push({
           id: nextNodeId++,
           type: 'terminal',
-          title: `Terminal (${obj.ptyId})`,
+          title: `Terminal (${shortPtyId(obj.ptyId)})`,
           data: { ptyId: obj.ptyId }
         });
       } else {
@@ -187,7 +186,7 @@ const WorkspaceContext = createContext(null);
 // --- Component: Terminal Tab ---
 function TerminalTab({ ptyId }) {
   const containerRef = useRef(null);
-  const { serverUrl, isConnected, onPtyEvent, isMobile } = useContext(WorkspaceContext);
+  const { serverUrl, onPtyEvent, isMobile } = useContext(WorkspaceContext);
   const [ctrlActive, setCtrlActive] = useState(false);
   const [altActive, setAltActive] = useState(false);
   const [symbolsOpen, setSymbolsOpen] = useState(true);
@@ -218,130 +217,7 @@ function TerminalTab({ ptyId }) {
 
     let session = activeTerminals[ptyId];
     if (!session) {
-      const term = new Terminal({
-        cursorBlink: true,
-        fontFamily: 'Fira Code, Menlo, Monaco, monospace',
-        fontSize: window.innerWidth <= 768 ? 12 : 12.5,
-        lineHeight: 1.2,
-        theme: {
-          background: '#1e1f22',
-          foreground: '#d4d4d4',
-          cursor: '#007acc',
-          cursorAccent: '#ffffff',
-          selectionBackground: 'rgba(0, 122, 204, 0.3)',
-          black: '#1e1f22',
-          red: '#f47067',
-          green: '#57c994',
-          yellow: '#d4c270',
-          blue: '#54b1ff',
-          magenta: '#db82ff',
-          cyan: '#5ffffe',
-          white: '#ffffff'
-        }
-      });
-
-      const fitAddon = new FitAddon();
-      term.loadAddon(fitAddon);
-
-      const terminalContainer = document.createElement('div');
-      terminalContainer.className = 'terminal-container';
-      term.open(terminalContainer);
-
-      let ws = null;
-      let reconnectTimeout = null;
-      let shouldReconnect = true;
-
-      const getWebSocketUrl = (id) => {
-        const wsUrl = serverUrl.replace(/^http/, 'ws');
-        return `${wsUrl}/ws?pty_id=${id}`;
-      };
-
-      const sendRaw = (payload) => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(payload);
-        } else {
-          fetch(`${serverUrl}/api`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              method: 'pty.write',
-              params: { pty_id: ptyId, input: payload }
-            })
-          }).catch(err => console.error("PTY Write failed", err));
-        }
-      };
-
-      const connectWs = () => {
-        if (!shouldReconnect) return;
-        const wsUrl = getWebSocketUrl(ptyId);
-        ws = new WebSocket(wsUrl);
-
-        ws.onmessage = (event) => {
-          try {
-            const data = JSON.parse(event.data);
-            if (data.output) {
-              term.write(data.output);
-            }
-            if (session.onPtyEvent) {
-              session.onPtyEvent(ptyId, data.running_agent, data.last_event);
-            }
-          } catch (e) {
-            console.error("Failed to parse WebSocket message:", e);
-          }
-        };
-
-        ws.onclose = () => {
-          if (shouldReconnect) {
-            clearTimeout(reconnectTimeout);
-            reconnectTimeout = setTimeout(connectWs, 2000);
-          }
-        };
-
-        ws.onerror = (err) => {
-          console.error(`WebSocket error for PTY ${ptyId}`, err);
-        };
-      };
-
-      connectWs();
-
-      term.onData((data) => {
-        let out = data;
-        if (session.transformInput) {
-          out = session.transformInput(data);
-        }
-        sendRaw(out);
-      });
-
-      let resizeTimeout;
-      term.onResize((size) => {
-        clearTimeout(resizeTimeout);
-        resizeTimeout = setTimeout(() => {
-          fetch(`${serverUrl}/api`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              method: 'pty.resize',
-              params: { pty_id: ptyId, cols: size.cols, rows: size.rows }
-            })
-          }).catch(err => console.error("PTY Resize failed", err));
-        }, 150);
-      });
-
-      session = {
-        term,
-        fitAddon,
-        container: terminalContainer,
-        sendRaw,
-        onPtyEvent,
-        transformInput: null,
-        close: () => {
-          shouldReconnect = false;
-          clearTimeout(reconnectTimeout);
-          if (ws) ws.close();
-          term.dispose();
-        }
-      };
-
+      session = createTerminalSession({ ptyId, serverUrl, onPtyEvent });
       activeTerminals[ptyId] = session;
     }
 
@@ -355,22 +231,10 @@ function TerminalTab({ ptyId }) {
     };
 
     const container = containerRef.current;
-    if (container) {
-      container.appendChild(session.container);
-      requestAnimationFrame(() => {
-        try {
-          session.fitAddon.fit();
-        } catch (e) {}
-      });
-    }
-
     let resizeObserver = null;
     if (container) {
-      resizeObserver = new ResizeObserver(() => {
-        try {
-          session.fitAddon.fit();
-        } catch (e) {}
-      });
+      session.mount(container);
+      resizeObserver = new ResizeObserver(() => session.fit());
       resizeObserver.observe(container);
     }
 
@@ -382,17 +246,13 @@ function TerminalTab({ ptyId }) {
         resizeObserver.disconnect();
       }
     };
-  }, [ptyId, serverUrl, isConnected]);
+  }, [ptyId, serverUrl]);
 
   // Refit terminal when extra keys bar visibility changes
   useEffect(() => {
     const session = ptyId ? activeTerminals[ptyId] : null;
     if (!session) return;
-    const raf = requestAnimationFrame(() => {
-      try {
-        session.fitAddon.fit();
-      } catch (e) {}
-    });
+    const raf = requestAnimationFrame(() => session.fit());
     return () => cancelAnimationFrame(raf);
   }, [barVisible, symbolsOpen, ptyId]);
 
@@ -1451,11 +1311,107 @@ function App() {
     }
   };
 
-  // Periodic Connection Polling
+  // Live session list: the server pushes it over /events whenever a session starts,
+  // ends or changes, so every tab sees every session. Polling is only the fallback
+  // while that socket is down.
   useEffect(() => {
+    let socket = null;
+    let stopped = false;
+    let retryTimer = null;
+    let staleTimer = null;
+    let pollTimer = null;
+    let lastMessageAt = 0;
+    let delay = 500;
+
+    const startPolling = () => {
+      if (!pollTimer) pollTimer = setInterval(checkConnection, 3000);
+    };
+    const stopPolling = () => {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    };
+    const drop = () => {
+      if (!socket) return;
+      socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+      try {
+        socket.close();
+      } catch {
+        // already closed
+      }
+      socket = null;
+    };
+    const scheduleRetry = () => {
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(openSocket, delay);
+      delay = Math.min(delay * 2, 5000);
+    };
+    const armStale = () => {
+      clearTimeout(staleTimer);
+      // The server sends a heartbeat every 15s.
+      staleTimer = setTimeout(() => {
+        drop();
+        startPolling();
+        scheduleRetry();
+      }, 40000);
+    };
+    function openSocket() {
+      if (stopped) return;
+      drop();
+      const s = new WebSocket(`${wsBaseUrl(serverUrl)}/events`);
+      socket = s;
+      lastMessageAt = Date.now();
+      s.onopen = () => {
+        delay = 500;
+        armStale();
+        stopPolling();
+        checkConnection();
+      };
+      s.onmessage = (event) => {
+        lastMessageAt = Date.now();
+        armStale();
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (msg.type === 'sessions') {
+          setSessions(msg.sessions || []);
+          setIsConnected(true);
+        }
+      };
+      s.onclose = () => {
+        if (socket !== s) return;
+        socket = null;
+        clearTimeout(staleTimer);
+        setIsConnected(false);
+        startPolling();
+        scheduleRetry();
+      };
+    }
+    const onResume = () => {
+      if (stopped || document.visibilityState !== 'visible') return;
+      if (!socket || socket.readyState !== WebSocket.OPEN || Date.now() - lastMessageAt > 20000) {
+        delay = 500;
+        openSocket();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('online', onResume);
+    window.addEventListener('focus', onResume);
     checkConnection();
-    const interval = setInterval(checkConnection, 3000);
-    return () => clearInterval(interval);
+    openSocket();
+    return () => {
+      stopped = true;
+      clearTimeout(retryTimer);
+      clearTimeout(staleTimer);
+      stopPolling();
+      drop();
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('online', onResume);
+      window.removeEventListener('focus', onResume);
+    };
   }, [serverUrl]);
 
   // Handle server url changes
@@ -1475,7 +1431,7 @@ function App() {
       newRoot.tabs.push({
         id: nextNodeId++,
         type: 'terminal',
-        title: `Terminal (${res.pty_id})`,
+        title: `Terminal (${shortPtyId(res.pty_id)})`,
         data: { ptyId: res.pty_id }
       });
       newRoot.activeTabIndex = 0;
@@ -1497,7 +1453,7 @@ function App() {
       newRoot.tabs.push({
         id: nextNodeId++,
         type: 'terminal',
-        title: `Terminal (${ptyId})`,
+        title: `Terminal (${shortPtyId(ptyId)})`,
         data: { ptyId }
       });
       newRoot.activeTabIndex = 0;
@@ -1523,17 +1479,36 @@ function App() {
         targetNode.tabs.push({
           id: nextNodeId++,
           type: 'terminal',
-          title: `Terminal (${ptyId})`,
+          title: `Terminal (${shortPtyId(ptyId)})`,
           data: { ptyId }
         });
         targetNode.activeTabIndex = targetNode.tabs.length - 1;
       }
+      setActiveMobileNodeId(targetNode.id);
       setRootNode({ ...newRoot });
       persistLayout(newRoot);
     }
   };
 
-  // Close PTY session from server
+  // Closing a tab only closes this view: the session keeps running on the server
+  // for every other tab and device, and stays in the Sessions list. A session whose
+  // program already exited is cleaned up along with its last view.
+  const detachTerminal = (ptyId) => {
+    const views = rootNode
+      ? getAllLeaves(rootNode).flatMap(leaf => leaf.tabs).filter(t => t.type === 'terminal' && t.data.ptyId === ptyId).length
+      : 0;
+    if (views > 1) return;
+    const session = activeTerminals[ptyId];
+    if (session && session.endedReason === 'exited') {
+      callRpc('pty.close', { pty_id: ptyId }).catch(() => {});
+    }
+    if (session) {
+      session.close();
+      delete activeTerminals[ptyId];
+    }
+  };
+
+  // End a session for everyone: stops its programs and closes every view of it.
   const closePtyFromServer = async (ptyId) => {
     try {
       await callRpc('pty.close', { pty_id: ptyId });
@@ -1603,7 +1578,7 @@ function App() {
 
     try {
       const res = await callRpc('pty.spawn', { cwd: activeWorkspacePath || '.' });
-      node.right.tabs[0].title = `Terminal (${res.pty_id})`;
+      node.right.tabs[0].title = `Terminal (${shortPtyId(res.pty_id)})`;
       node.right.tabs[0].data.ptyId = res.pty_id;
       setRootNode({ ...newRoot });
       persistLayout(newRoot);
@@ -1623,11 +1598,7 @@ function App() {
     if (node.type === 'leaf') {
       node.tabs.forEach(tab => {
         if (tab.type === 'terminal' && tab.data.ptyId) {
-          callRpc('pty.close', { pty_id: tab.data.ptyId }).catch(err => console.error(err));
-          if (activeTerminals[tab.data.ptyId]) {
-            activeTerminals[tab.data.ptyId].close();
-            delete activeTerminals[tab.data.ptyId];
-          }
+          detachTerminal(tab.data.ptyId);
         }
       });
     }
@@ -1698,7 +1669,7 @@ function App() {
 
       try {
         const res = await callRpc('pty.spawn', { cwd: activeWorkspacePath || '.' });
-        newTab.title = `Terminal (${res.pty_id})`;
+        newTab.title = `Terminal (${shortPtyId(res.pty_id)})`;
         newTab.data.ptyId = res.pty_id;
         setRootNode({ ...newRoot });
         persistLayout(newRoot);
@@ -1735,11 +1706,7 @@ function App() {
 
     const tab = node.tabs[index];
     if (tab && tab.type === 'terminal' && tab.data.ptyId) {
-      callRpc('pty.close', { pty_id: tab.data.ptyId }).catch(err => console.error(err));
-      if (activeTerminals[tab.data.ptyId]) {
-        activeTerminals[tab.data.ptyId].close();
-        delete activeTerminals[tab.data.ptyId];
-      }
+      detachTerminal(tab.data.ptyId);
     }
 
     node.tabs.splice(index, 1);
@@ -1897,7 +1864,15 @@ function App() {
   const activeMobileTab = activeMobileLeaf ? activeMobileLeaf.tabs[activeMobileLeaf.activeTabIndex] : null;
   const activeMobileTargetId = activeMobileLeaf ? activeMobileLeaf.id : activePanelId;
 
-  const activeSessions = sessions.filter(s => s.cwd === activeWorkspacePath);
+  // Every session on the server, this workspace's first (server order is oldest first).
+  const sortedSessions = [...sessions].sort(
+    (a, b) => (a.cwd === activeWorkspacePath ? 0 : 1) - (b.cwd === activeWorkspacePath ? 0 : 1)
+  );
+
+  const endSession = (s) => {
+    if (!s.exited && !confirm(`End terminal ${shortPtyId(s.pty_id)}? Its programs stop for every tab and device.`)) return;
+    closePtyFromServer(s.pty_id);
+  };
 
   const getTabIcon = (type) => {
     switch (type) {
@@ -2075,29 +2050,36 @@ function App() {
                     }}>+ New</button>
                   </div>
                   <div className="sessions-list" style={{ padding: '8px', overflowY: 'auto', flex: 1 }}>
-                    {activeSessions.length === 0 ? (
-                      <div className="sessions-placeholder">No active PTY sessions.</div>
+                    {sortedSessions.length === 0 ? (
+                      <div className="sessions-placeholder">No sessions running on the server.</div>
                     ) : (
-                      activeSessions.map(s => {
+                      sortedSessions.map(s => {
                         const isAttached = rootNode ? getAllLeaves(rootNode).some(leaf => leaf.tabs.some(t => t.type === 'terminal' && t.data.ptyId === s.pty_id)) : false;
                         const statusObj = ptyStatus[s.pty_id] || {};
                         const runningAgent = statusObj.runningAgent || s.running_agent;
                         const lastEvent = statusObj.lastEvent || s.last_event;
+                        const viewers = s.viewers || 0;
 
                         return (
                           <div key={s.pty_id} className={`session-card ${isAttached ? 'active' : ''}`}>
                             <div className="session-card-header">
-                              <span className="session-id">ID: {s.pty_id}</span>
+                              <span className="session-id">Terminal {shortPtyId(s.pty_id)}</span>
                               <span className="session-size">{s.cols}x{s.rows}</span>
                             </div>
+                            <div className="session-cwd" title={s.cwd}>{s.cwd}</div>
                             <div className="session-details" style={{ margin: '6px 0', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                              {s.exited && <span className="badge badge-muted">Exited</span>}
                               {runningAgent && <span className="badge badge-primary">{runningAgent}</span>}
-                              {lastEvent && <span className="badge" style={{ backgroundColor: 'var(--muted)', border: '1px solid var(--border)' }}>{lastEvent}</span>}
-                              {isAttached && <span className="badge" style={{ backgroundColor: 'rgba(87, 201, 148, 0.2)', color: '#57c994', border: '1px solid rgba(87, 201, 148, 0.3)' }}>Attached</span>}
+                              {lastEvent && <span className="badge badge-muted">{lastEvent}</span>}
+                              <span className="badge badge-muted">{viewers === 0 ? 'Detached' : `${viewers} viewing`}</span>
+                              {isAttached && <span className="badge" style={{ backgroundColor: 'rgba(87, 201, 148, 0.2)', color: '#57c994', border: '1px solid rgba(87, 201, 148, 0.3)' }}>Open here</span>}
+                              {s.cwd !== activeWorkspacePath && <span className="badge badge-muted">Other folder</span>}
                             </div>
                             <div className="session-card-footer" style={{ display: 'flex', gap: '6px' }}>
-                              {!isAttached && <button className="btn btn-primary btn-sm attach-btn" onClick={() => attachPtyToWorkspace(s.pty_id)}>Attach</button>}
-                              <button className="btn btn-secondary btn-sm close-btn action-btn-danger" onClick={() => closePtyFromServer(s.pty_id)}>Close</button>
+                              {!isAttached && (
+                                <button className="btn btn-primary btn-sm attach-btn" onClick={() => { attachPtyToWorkspace(s.pty_id); setSidebarMobileOpen(false); }}>Open</button>
+                              )}
+                              <button className="btn btn-secondary btn-sm close-btn action-btn-danger" onClick={() => endSession(s)}>{s.exited ? 'Remove' : 'End'}</button>
                             </div>
                           </div>
                         );

@@ -24,6 +24,7 @@
 # Auto-generated app state
 /dashboard_state.yaml
 /ghost-mux-server/workspaces.yaml
+/workspaces.yaml
 
 
 # Zig build cache & outputs
