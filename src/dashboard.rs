@@ -6148,21 +6148,28 @@ fn line_looks_like_prompt(line: &str) -> bool {
 fn send_desktop_notification(title: &str, message: &str) {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(format!(
-                "display notification {:?} with title {:?}",
-                message, title
-            ))
-            .spawn();
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.arg("-e").arg(format!(
+            "display notification {:?} with title {:?}",
+            message, title
+        ));
+        run_and_reap(cmd);
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("notify-send")
-            .arg(title)
-            .arg(message)
-            .spawn();
+        let mut cmd = std::process::Command::new("notify-send");
+        cmd.arg(title).arg(message);
+        run_and_reap(cmd);
     }
+}
+
+/// Run a command without blocking the UI. The background thread waits for it,
+/// because a child that is never waited on stays a zombie until the app quits.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn run_and_reap(mut cmd: std::process::Command) {
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
 }
 
 fn format_kb_as_mb(kb: u64) -> String {
@@ -8725,6 +8732,17 @@ fn terminal_rows_to_text(rows: &[Vec<(char, u32, u32)>]) -> String {
     lines.join("\n")
 }
 
+fn terminal_relative_position(
+    position: Point<Pixels>,
+    bounds: Option<&Bounds<Pixels>>,
+) -> Option<(f32, f32)> {
+    let bounds = bounds?;
+    Some((
+        (position.x - bounds.origin.x).as_f32().max(0.0),
+        (position.y - bounds.origin.y).as_f32().max(0.0),
+    ))
+}
+
 fn terminal_position_to_cell(
     position: Point<Pixels>,
     bounds: Option<Bounds<Pixels>>,
@@ -8808,9 +8826,15 @@ fn render_terminal(
     let term_entity_select_move = term.clone();
     let term_entity_select_end = term.clone();
     let term_entity_select_end_out = term.clone();
+    let term_entity_right_down = term.clone();
+    let term_entity_right_up = term.clone();
+    let term_entity_middle_down = term.clone();
+    let term_entity_middle_up = term.clone();
     let term_entity_click = term.clone();
     let fh_click = focus_handle.clone();
     let fh_click_mouse_down = focus_handle.clone();
+    let fh_right_down = focus_handle.clone();
+    let fh_middle_down = focus_handle.clone();
     let term_font_family: SharedString = terminal_settings.font_family.clone().into();
     let term_font_size = terminal_settings.font_size;
     let term_line_height = terminal_settings.line_height;
@@ -8921,7 +8945,17 @@ fn render_terminal(
             term_entity_select_start.update(cx, |m, inner_cx| {
                 m.needs_attention = false;
                 m.job_done = false;
-                if let Some((row, col)) = terminal_position_to_cell(
+                if m.is_mouse_tracking() && !event.modifiers.shift {
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Press,
+                        Some(libghostty_vt::mouse::Button::Left),
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
+                } else if let Some((row, col)) = terminal_position_to_cell(
                     event.position,
                     m.viewport_bounds.clone(),
                     term_line_height,
@@ -8936,57 +8970,165 @@ fn render_terminal(
             });
             cx.stop_propagation();
         })
-        .on_mouse_move(move |event, _window, cx| {
-            if !event.dragging() {
-                return;
-            }
-            term_entity_select_move.update(cx, |m, inner_cx| {
-                if let Some((row, col)) = terminal_position_to_cell(
-                    event.position,
-                    m.viewport_bounds.clone(),
-                    term_line_height,
-                    term_char_width,
-                    m.rows,
-                    m.cols,
-                    true,
-                ) {
-                    m.update_selection(row, col);
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            window.focus(&fh_right_down, cx);
+            crate::browser::restore_gpui_focus(window);
+            term_entity_right_down.update(cx, |m, inner_cx| {
+                if m.is_mouse_tracking() && !event.modifiers.shift {
+                    m.needs_attention = false;
+                    m.job_done = false;
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Press,
+                        Some(libghostty_vt::mouse::Button::Right),
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
                     inner_cx.notify();
+                }
+            });
+        })
+        .on_mouse_down(MouseButton::Middle, move |event, window, cx| {
+            window.focus(&fh_middle_down, cx);
+            crate::browser::restore_gpui_focus(window);
+            term_entity_middle_down.update(cx, |m, inner_cx| {
+                if m.is_mouse_tracking() && !event.modifiers.shift {
+                    m.needs_attention = false;
+                    m.job_done = false;
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Press,
+                        Some(libghostty_vt::mouse::Button::Middle),
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
+                    inner_cx.notify();
+                }
+            });
+        })
+        .on_mouse_move(move |event, _window, cx| {
+            term_entity_select_move.update(cx, |m, inner_cx| {
+                if m.selection_dragging {
+                    if let Some((row, col)) = terminal_position_to_cell(
+                        event.position,
+                        m.viewport_bounds.clone(),
+                        term_line_height,
+                        term_char_width,
+                        m.rows,
+                        m.cols,
+                        true,
+                    ) {
+                        m.update_selection(row, col);
+                        inner_cx.notify();
+                    }
+                } else if m.is_mouse_tracking() {
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    let button = m.mouse_button_pressed;
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Motion,
+                        button,
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
                 }
             });
         })
         .on_mouse_up(MouseButton::Left, move |event, _window, cx| {
             term_entity_select_end.update(cx, |m, inner_cx| {
-                if let Some((row, col)) = terminal_position_to_cell(
-                    event.position,
-                    m.viewport_bounds.clone(),
-                    term_line_height,
-                    term_char_width,
-                    m.rows,
-                    m.cols,
-                    true,
-                ) {
-                    m.update_selection(row, col);
+                if m.selection_dragging {
+                    if let Some((row, col)) = terminal_position_to_cell(
+                        event.position,
+                        m.viewport_bounds.clone(),
+                        term_line_height,
+                        term_char_width,
+                        m.rows,
+                        m.cols,
+                        true,
+                    ) {
+                        m.update_selection(row, col);
+                    }
+                    m.end_selection();
+                    inner_cx.notify();
+                } else if m.is_mouse_tracking() {
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Release,
+                        Some(libghostty_vt::mouse::Button::Left),
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
+                    inner_cx.notify();
                 }
-                m.end_selection();
-                inner_cx.notify();
+            });
+        })
+        .on_mouse_up(MouseButton::Right, move |event, _window, cx| {
+            term_entity_right_up.update(cx, |m, inner_cx| {
+                if m.is_mouse_tracking() && !event.modifiers.shift {
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Release,
+                        Some(libghostty_vt::mouse::Button::Right),
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
+                    inner_cx.notify();
+                }
+            });
+        })
+        .on_mouse_up(MouseButton::Middle, move |event, _window, cx| {
+            term_entity_middle_up.update(cx, |m, inner_cx| {
+                if m.is_mouse_tracking() && !event.modifiers.shift {
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Release,
+                        Some(libghostty_vt::mouse::Button::Middle),
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
+                    inner_cx.notify();
+                }
             });
         })
         .on_mouse_up_out(MouseButton::Left, move |event, _window, cx| {
             term_entity_select_end_out.update(cx, |m, inner_cx| {
-                if let Some((row, col)) = terminal_position_to_cell(
-                    event.position,
-                    m.viewport_bounds.clone(),
-                    term_line_height,
-                    term_char_width,
-                    m.rows,
-                    m.cols,
-                    true,
-                ) {
-                    m.update_selection(row, col);
+                if m.selection_dragging {
+                    if let Some((row, col)) = terminal_position_to_cell(
+                        event.position,
+                        m.viewport_bounds.clone(),
+                        term_line_height,
+                        term_char_width,
+                        m.rows,
+                        m.cols,
+                        true,
+                    ) {
+                        m.update_selection(row, col);
+                    }
+                    m.end_selection();
+                    inner_cx.notify();
+                } else if m.mouse_button_pressed == Some(libghostty_vt::mouse::Button::Left) {
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.send_mouse_event(
+                        libghostty_vt::mouse::Action::Release,
+                        Some(libghostty_vt::mouse::Button::Left),
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
+                    inner_cx.notify();
                 }
-                m.end_selection();
-                inner_cx.notify();
             });
         })
         .on_action(move |_: &TerminalTab, _window, cx| {
@@ -9010,7 +9152,14 @@ fn render_terminal(
                 let delta = m.scroll_accumulator.trunc() as isize;
                 if delta != 0 {
                     m.scroll_accumulator -= delta as f32;
-                    m.scroll_by_lines(delta);
+                    let pos = terminal_relative_position(event.position, m.viewport_bounds.as_ref());
+                    m.scroll_wheel(
+                        delta,
+                        pos,
+                        &event.modifiers,
+                        term_line_height,
+                        term_char_width,
+                    );
                     inner_cx.notify();
                 }
             });

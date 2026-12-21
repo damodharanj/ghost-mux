@@ -4,6 +4,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use gpui::*;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
+use crate::shell_process::ShellProcess;
+
 // Actions for terminal key handling (override gpui-component Root's Tab focus traversal)
 actions!(terminal, [TerminalTab, TerminalShiftTab]);
 
@@ -16,7 +18,7 @@ pub fn register_bindings(cx: &mut App) {
 }
 
 use libghostty_vt::{
-    key,
+    key, mouse,
     render::{CellIterator, RowIterator},
     style::RgbColor,
     terminal::ScrollViewport,
@@ -43,10 +45,13 @@ pub struct TerminalModel {
     pub cell_iter: CellIterator<'static>,
     pub key_encoder: key::Encoder<'static>,
     pub key_event: key::Event<'static>,
+    pub mouse_encoder: mouse::Encoder<'static>,
+    pub mouse_event: mouse::Event<'static>,
+    pub mouse_button_pressed: Option<mouse::Button>,
 
     pub writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
     pub pty_master: Option<Arc<Mutex<Box<dyn MasterPty + Send>>>>,
-    pub shell_pid: Option<u32>,
+    shell: Option<ShellProcess>,
 
     pub rows: usize,
     pub cols: usize,
@@ -93,7 +98,7 @@ impl TerminalModel {
         let mut pty_id = None;
         let mut writer = None;
         let mut pty_master = None;
-        let mut shell_pid = None;
+        let mut shell = None;
 
         if let Some(ref url) = server_url {
             let params = serde_json::json!({
@@ -149,7 +154,7 @@ impl TerminalModel {
                 .slave
                 .spawn_command(cmd)
                 .expect("Failed to spawn shell");
-            shell_pid = child.process_id();
+            shell = Some(ShellProcess::new(child));
             drop(pair.slave);
 
             let writer_raw = pair.master.take_writer().expect("Failed to get PTY writer");
@@ -250,6 +255,10 @@ impl TerminalModel {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(16))
                 .await;
+            // Stop polling once the terminal has been closed.
+            if entity.upgrade().is_none() {
+                break;
+            }
             let mut buf: Vec<u8> = Vec::new();
             let mut latest_agent = None;
             let mut latest_event = None;
@@ -328,6 +337,9 @@ impl TerminalModel {
         })
         .detach();
 
+        let mut mouse_encoder = mouse::Encoder::new().expect("mouse::Encoder::new");
+        mouse_encoder.set_track_last_cell(true);
+
         Self {
             terminal,
             render_state: RenderState::new().expect("RenderState::new"),
@@ -335,9 +347,12 @@ impl TerminalModel {
             cell_iter: CellIterator::new().expect("CellIterator::new"),
             key_encoder: key::Encoder::new().expect("key::Encoder::new"),
             key_event: key::Event::new().expect("key::Event::new"),
+            mouse_encoder,
+            mouse_event: mouse::Event::new().expect("mouse::Event::new"),
+            mouse_button_pressed: None,
             writer,
             pty_master,
-            shell_pid,
+            shell,
             rows: ROWS,
             cols: COLS,
             focus_handle,
@@ -626,6 +641,122 @@ impl TerminalModel {
 
     // --- Resize -----------------------------------------------------------
 
+    /// Returns true if the terminal application has enabled any mouse tracking mode.
+    pub fn is_mouse_tracking(&self) -> bool {
+        self.terminal.is_mouse_tracking().unwrap_or(false)
+    }
+
+    /// Encode and send a mouse event to the PTY using libghostty-vt's mouse encoder.
+    pub fn send_mouse_event(
+        &mut self,
+        action: mouse::Action,
+        button: Option<mouse::Button>,
+        position_px: Option<(f32, f32)>,
+        modifiers: &Modifiers,
+        line_height: f32,
+        char_width: f32,
+    ) {
+        match action {
+            mouse::Action::Press => {
+                if let Some(btn) = button {
+                    if !matches!(btn, mouse::Button::Four | mouse::Button::Five) {
+                        self.mouse_button_pressed = Some(btn);
+                    }
+                }
+            }
+            mouse::Action::Release => {
+                self.mouse_button_pressed = None;
+            }
+            mouse::Action::Motion => {}
+            _ => {}
+        }
+
+        let cell_width = (char_width.round() as u32).max(1);
+        let cell_height = (line_height.round() as u32).max(1);
+        let (screen_width, screen_height) = if let Some(ref b) = self.viewport_bounds {
+            (
+                (b.size.width.as_f32().round() as u32).max(cell_width),
+                (b.size.height.as_f32().round() as u32).max(cell_height),
+            )
+        } else {
+            (
+                (self.cols as u32).saturating_mul(cell_width).max(cell_width),
+                (self.rows as u32).saturating_mul(cell_height).max(cell_height),
+            )
+        };
+
+        let (x, y) = position_px.unwrap_or((0.0, 0.0));
+        let x = x.clamp(0.0, (screen_width.saturating_sub(1)) as f32);
+        let y = y.clamp(0.0, (screen_height.saturating_sub(1)) as f32);
+
+        self.mouse_encoder.set_options_from_terminal(&self.terminal);
+        self.mouse_encoder.set_size(mouse::EncoderSize {
+            screen_width,
+            screen_height,
+            cell_width,
+            cell_height,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
+        self.mouse_encoder
+            .set_any_button_pressed(self.mouse_button_pressed.is_some());
+
+        self.mouse_event
+            .set_action(action)
+            .set_button(button)
+            .set_mods(gpui_mods_to_ghostty(modifiers))
+            .set_position(mouse::Position { x, y });
+
+        let mut buf = Vec::new();
+        if self
+            .mouse_encoder
+            .encode_to_vec(&self.mouse_event, &mut buf)
+            .is_ok()
+            && !buf.is_empty()
+        {
+            self.send_key(&buf);
+        }
+    }
+
+    /// Handle a scroll wheel gesture. When the running program has enabled
+    /// terminal mouse tracking, forwards encoded wheel events to the PTY;
+    /// otherwise scrolls the local viewport (or sends Up/Down on alternate screen).
+    pub fn scroll_wheel(
+        &mut self,
+        lines: isize,
+        position_px: Option<(f32, f32)>,
+        modifiers: &Modifiers,
+        line_height: f32,
+        char_width: f32,
+    ) {
+        if lines == 0 {
+            return;
+        }
+
+        if self.is_mouse_tracking() {
+            let button = if lines < 0 {
+                mouse::Button::Four
+            } else {
+                mouse::Button::Five
+            };
+            let count = lines.abs() as usize;
+            for _ in 0..count {
+                self.send_mouse_event(
+                    mouse::Action::Press,
+                    Some(button),
+                    position_px,
+                    modifiers,
+                    line_height,
+                    char_width,
+                );
+            }
+        } else {
+            self.scroll_by_lines(lines);
+        }
+    }
+
     /// Scroll the terminal viewport by `lines` lines.
     /// Negative scrolls up (toward history), positive scrolls down (toward bottom).
     pub fn scroll_by_lines(&mut self, lines: isize) {
@@ -718,7 +849,7 @@ impl TerminalModel {
     }
 
     pub fn shell_pid(&self) -> Option<u32> {
-        self.shell_pid
+        self.shell.as_ref().and_then(|shell| shell.pid())
     }
 
     pub fn get_last_nonempty_line(&mut self) -> Option<String> {
@@ -872,6 +1003,16 @@ fn unshifted_codepoint(key: &str) -> char {
 
 impl Drop for TerminalModel {
     fn drop(&mut self) {
+        // The reader thread holds its own PTY handle, so dropping ours doesn't
+        // hang up the terminal; the processes have to be signalled explicitly.
+        #[cfg(unix)]
+        if let Some(ref shell) = self.shell {
+            let foreground = self
+                .pty_master
+                .as_ref()
+                .and_then(|master| master.lock().ok()?.process_group_leader());
+            shell.hang_up(foreground);
+        }
         if let (Some(ref url), Some(ref pty_id)) = (&self.server_url, &self.pty_id) {
             let url_clone = url.clone();
             let pty_id_clone = pty_id.clone();

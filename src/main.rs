@@ -8,6 +8,7 @@ mod lsp;
 mod persist;
 mod remote_api;
 mod settings;
+mod shell_process;
 mod terminal;
 
 use dashboard::DashboardView;
