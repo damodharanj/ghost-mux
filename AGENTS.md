@@ -151,7 +151,7 @@ Ghost-mux provides first-class support and integration for LLM and coding CLI ag
 | [settings.yaml](file:///Users/saranyadamo/Downloads/ghost-mux/settings.yaml) | Runtime fonts, styling boundaries, radius configurations |
 | [dashboard_state.yaml](file:///Users/saranyadamo/Downloads/ghost-mux/dashboard_state.yaml) | Auto-generated persistence of layouts, tab mappings, and ratios |
 | [Todo.md](file:///Users/saranyadamo/Downloads/ghost-mux/Todo.md) | Ongoing roadmap goals (LSP support, Mobile, Syntax highlight, etc.) |
-| [README.md](file:///Users/saranyadamo/ghost-mux/README.md) | User overview, instructions, macOS Gatekeeper troubleshooting, and Linux / Codespaces build guidelines |
+| [README.md](file:///Users/saranyadamo/ghost-mux/README.md) | User overview, instructions, macOS Gatekeeper troubleshooting, Web Dashboard auth/passkey/notification/PWA docs, and Linux / Codespaces build guidelines |
 | [Wasm_Compilation_Guide.md](file:///Users/saranyadamo/Downloads/ghost-mux/Wasm_Compilation_Guide.md) | Guide for client-server WebAssembly (Wasm) compilation, blockers, and architecture |
 | [patches/libghostty-vt-sys](file:///Users/saranyadamo/Downloads/ghost-mux/patches/libghostty-vt-sys) | Vendored bindings of `libghostty-vt` with a custom Zig-based [build.rs](file:///Users/saranyadamo/Downloads/ghost-mux/patches/libghostty-vt-sys/build.rs#L337) detecting the repo-local Zig compiler and applying a [macOS SDK overlay](file:///Users/saranyadamo/Downloads/ghost-mux/patches/libghostty-vt-sys/build.rs#L172) when needed |
 | [patches/gpui-component](file:///Users/saranyadamo/Downloads/ghost-mux/patches/gpui-component) | Local component toolkit fork modifying panel restoring behavior |
@@ -172,10 +172,13 @@ Ghost-mux provides first-class support and integration for LLM and coding CLI ag
 | [tools/windows/run-production.cmd](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/run-production.cmd) | CMD launcher shim for production |
 | [tools/linux/dev-run.sh](file:///Users/saranyadamo/Downloads/ghost-mux/tools/linux/dev-run.sh) | Quick development runner on Unix systems |
 | [tools/linux/dev-run-server.sh](file:///Users/saranyadamo/Downloads/ghost-mux/tools/linux/dev-run-server.sh) | Quick development server runner on Unix systems |
+| [tools/linux/dev-run-all.sh](file:///Users/saranyadamo/ghost-mux/tools/linux/dev-run-all.sh) | Combined GUI and server dev runner on Unix systems (shares `GHOST_MUX_SERVER_KEY` with `--access-key`) |
 | [tools/macos/dev-run.sh](file:///Users/saranyadamo/Downloads/ghost-mux/tools/macos/dev-run.sh) | Development runner command on macOS |
 | [tools/macos/dev-run-server.sh](file:///Users/saranyadamo/Downloads/ghost-mux/tools/macos/dev-run-server.sh) | Development server runner command on macOS |
+| [tools/macos/dev-run-all.sh](file:///Users/saranyadamo/ghost-mux/tools/macos/dev-run-all.sh) | Combined GUI and server dev runner on macOS (shares `GHOST_MUX_SERVER_KEY` with `--access-key`) |
 | [tools/windows/dev-run.ps1](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/dev-run.ps1) | PowerShell debug dev runner on Windows |
 | [tools/windows/dev-run-server.ps1](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/dev-run-server.ps1) | PowerShell debug dev server runner on Windows |
+| [tools/windows/dev-run-all.ps1](file:///Users/saranyadamo/ghost-mux/tools/windows/dev-run-all.ps1) | Combined PowerShell GUI and server dev runner on Windows (shares `GHOST_MUX_SERVER_KEY` with `--access-key`) |
 | [tools/windows/dev-run.cmd](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/dev-run.cmd) | CMD shim for developer run command |
 | [tools/windows/dev-run-server.cmd](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/dev-run-server.cmd) | CMD shim for developer server run command |
 | [web/index.html](file:///Users/saranyadamo/Downloads/ghost-mux/web/index.html) | HTML entrypoint template for the mobile-responsive Web Dashboard (PWA manifest, app title, and icons) |
@@ -269,7 +272,7 @@ cargo check
 # Dev run GUI and server separately
 ./tools/macos/dev-run-server.sh
 
-# Dev run GUI and server together
+# Dev run GUI and server together (exports/reuses GHOST_MUX_SERVER_KEY and passes --access-key)
 ./tools/macos/dev-run-all.sh
 
 # Production bundle → dist/<bin>/
@@ -300,6 +303,9 @@ cargo check
 # Dev run server separately
 ./tools/linux/dev-run-server.sh
 
+# Dev run GUI and server together (exports/reuses GHOST_MUX_SERVER_KEY and passes --access-key)
+./tools/linux/dev-run-all.sh
+
 # Production bundle → dist/<bin>/
 ./tools/linux/build-production.sh
 
@@ -322,7 +328,7 @@ cargo check
 # Dev run server separately
 .\tools\windows\dev-run-server.ps1
 
-# Dev run GUI and server together
+# Dev run GUI and server together (sets/reuses GHOST_MUX_SERVER_KEY and passes --access-key)
 .\tools\windows\dev-run-all.ps1
 
 # Production bundle → dist\<bin>\

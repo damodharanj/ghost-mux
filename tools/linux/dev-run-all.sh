@@ -11,7 +11,9 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 
 echo "==> Starting ghost-mux-server in background (port 3030)..."
-cargo run --manifest-path ghost-mux-server/Cargo.toml --target-dir target -- --port 3030 &
+# One access key for both: the server requires it, the GUI sends it.
+export GHOST_MUX_SERVER_KEY="${GHOST_MUX_SERVER_KEY:-dev-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')}"
+cargo run --manifest-path ghost-mux-server/Cargo.toml --target-dir target -- --port 3030 --access-key "$GHOST_MUX_SERVER_KEY" &
 SERVER_PID=$!
 
 # Ensure server is cleaned up when this runner script exits

@@ -153,6 +153,27 @@ To fix this and run the app, you just need to clear the quarantine flag:
 
 ---
 
+## Web Dashboard: Login, Face ID / Fingerprint, Notifications, Install
+
+`ghost-mux-server` serves the web dashboard at `/` and now requires a login (it hands out shells).
+
+- **Access key.** Generated on first start and printed on the console with a one-click link (`http://host:port/#key=…`). It is stored with the other server state in `~/.ghost-mux/server/server-state.json` (mode 0600). `--access-key <key>` / `GHOST_MUX_ACCESS_KEY` uses your own; `--reset-access-key` makes a new one and signs everyone out. Scripts and the desktop app send it as `Authorization: Bearer <key>` (the desktop app reads `GHOST_MUX_SERVER_KEY`; `dev-run-all` sets both for you).
+- **Face ID / Touch ID / fingerprint.** After signing in with the key, the app offers to register a passkey (WebAuthn, platform authenticator, user verification required). Later visits unlock with one touch, and the app locks again after 5 minutes in the background (adjustable in **🔔 → Security & notifications**). Passkeys can be listed and removed there.
+- **Agent notifications.** When an agent (Claude Code, Gemini, Cursor, OpenCode, Pi) in any server terminal finishes a turn or asks for permission/input, every open tab shows a toast and marks the terminal, and devices that turned on notifications get a Web Push, even with the app closed. Tapping it opens that terminal. On start the server installs the same lifecycle hooks the desktop app does (`--no-agent-hooks` skips that).
+- **Install as an app.** The dashboard is a PWA: on Android/desktop Chrome use *Install app*; on iPhone/iPad use Safari's *Share → Add to Home Screen* (required on iOS before notifications can be enabled).
+
+**HTTPS is required** for passkeys, push notifications and installing on a phone (browsers allow these only in secure contexts; `localhost` counts, a LAN IP does not). Put the server behind an HTTPS address, for example:
+
+```bash
+ghost-mux-server --port 3030
+tailscale serve --bg 3030          # → https://<machine>.<tailnet>.ts.net
+# or: cloudflared tunnel --url http://127.0.0.1:3030
+```
+
+Passkeys are tied to the host name you register them on. If Safari push fails with `BadJwtToken`, set `--vapid-subject mailto:you@your-domain` (a contact address you control). `--no-auth` turns login off entirely; use it only on a trusted network.
+
+---
+
 ## Customizing Configuration
 
 Configuration values are stored in [settings.yaml](file:///Users/saranyadamo/Downloads/ghost-mux/settings.yaml). A sample file might look like this:
