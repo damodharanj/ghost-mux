@@ -22,8 +22,14 @@ pub fn call_remote_api(server_url: &str, method: &str, params: Value) -> Result<
         "params": params,
     });
 
-    let resp = ureq::post(&url)
-        .set("Content-Type", "application/json")
+    let mut request = ureq::post(&url).set("Content-Type", "application/json");
+    // ghost-mux-server requires its access key unless started with --no-auth.
+    if let Ok(key) = std::env::var("GHOST_MUX_SERVER_KEY") {
+        if !key.trim().is_empty() {
+            request = request.set("Authorization", &format!("Bearer {}", key.trim()));
+        }
+    }
+    let resp = request
         .send_json(req)
         .map_err(|e| format!("HTTP request to {} failed: {}", url, e))?;
 

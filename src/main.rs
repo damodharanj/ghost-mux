@@ -2,6 +2,7 @@
 
 mod browser;
 mod dashboard;
+mod agent_hooks;
 mod hook_server;
 mod layout;
 mod lsp;

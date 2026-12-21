@@ -14,12 +14,18 @@ use serde_json::Value;
 // PTY dependencies
 use portable_pty::CommandBuilder;
 
+#[path = "../../src/agent_hooks.rs"]
+mod agent_hooks;
+mod auth;
+mod crypto;
+mod push;
 #[path = "../../src/shell_process.rs"]
 mod shell_process;
 mod sessions;
 mod ws;
 
-use sessions::{EventBus, PtySession, SpawnOptions, HEARTBEAT};
+use auth::{Auth, AuthOptions, RequestInfo};
+use sessions::{Attention, EventBus, PtySession, SpawnOptions, CLOSE_UNAUTHORIZED, HEARTBEAT};
 
 
 // --- Constants ---
@@ -27,13 +33,15 @@ const DEFAULT_COLS: usize = 80;
 const DEFAULT_ROWS: usize = 24;
 
 
-// Normalize agent hooks events like in hook_server.rs
-fn normalize_event(raw: &str) -> &'static str {
+/// Normalizes agent hook event names (as in the desktop app's hook_server.rs).
+/// Tool-use events mean the agent is working again (e.g. after an approval).
+fn normalize_event(raw: &str) -> Option<&'static str> {
     match raw.to_lowercase().as_str() {
-        "start" | "started" | "sessionstart" | "session_start" | "task_started" | "userpromptsubmit" => "Start",
-        "stop" | "completed" | "sessionend" | "session_end" | "agent-turn-complete" | "task_complete" => "Stop",
-        "permissionrequest" | "waiting-for-input" | "exec_approval_request" | "apply_patch_approval_request" | "request_user_input" => "PermissionRequest",
-        _ => "Unknown",
+        "start" | "started" | "sessionstart" | "session_start" | "task_started" | "userpromptsubmit"
+        | "pretooluse" | "posttooluse" | "posttoolusefailure" => Some("Start"),
+        "stop" | "completed" | "sessionend" | "session_end" | "agent-turn-complete" | "task_complete" => Some("Stop"),
+        "permissionrequest" | "waiting-for-input" | "exec_approval_request" | "apply_patch_approval_request" | "request_user_input" => Some("PermissionRequest"),
+        _ => None,
     }
 }
 
@@ -261,11 +269,16 @@ struct ServerState {
     /// WebSocket viewer ids; 0 is reserved for the `pty.resize` RPC.
     next_viewer_id: AtomicU64,
     port: u16,
+    /// Address programs in a terminal use to reach the hook endpoint.
+    hook_host: String,
     workspaces: Mutex<WorkspacesConfig>,
     /// Random per run and part of every PTY id, so a tab saved before a restart
     /// can't attach to an unrelated new session that reused its number.
     instance: String,
     bus: Arc<EventBus>,
+    auth: Arc<Auth>,
+    /// Contact sent to push services in the VAPID token.
+    vapid_subject: String,
 }
 
 /// Five base-36 characters that differ between server runs.
@@ -286,7 +299,7 @@ fn instance_tag() -> String {
 }
 
 impl ServerState {
-    fn new(port: u16) -> Self {
+    fn new(port: u16, hook_host: String, auth: Arc<Auth>, vapid_subject: String) -> Self {
         Self {
             ptys: Mutex::new(HashMap::new()),
             lsps: Mutex::new(HashMap::new()),
@@ -294,10 +307,71 @@ impl ServerState {
             next_lsp_id: std::sync::atomic::AtomicUsize::new(1),
             next_viewer_id: AtomicU64::new(1),
             port,
+            hook_host,
             workspaces: Mutex::new(WorkspacesConfig::load()),
             instance: instance_tag(),
             bus: Arc::new(EventBus::new()),
+            auth,
+            vapid_subject,
         }
+    }
+
+    /// Tells every open web tab (over `/events`) and every subscribed device
+    /// (over Web Push) that an agent needs the user's attention.
+    fn notify(&self, session: &PtySession, kind: Attention) {
+        let agent = session
+            .foreground_program()
+            .map(|name| {
+                let mut chars = name.chars();
+                chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+            })
+            .unwrap_or_else(|| "Agent".to_string());
+        let title = match kind {
+            Attention::Finished => format!("{agent} finished"),
+            Attention::NeedsInput => format!("{agent} needs your input"),
+        };
+        let folder = Path::new(&session.cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| session.cwd.clone());
+        let short_id = session.id.rsplit('-').next().unwrap_or(&session.id).to_string();
+        let body = format!("Terminal {short_id} · {folder}");
+        let note = self.bus.push_note(serde_json::json!({
+            "type": "notify",
+            "kind": kind.as_str(),
+            "pty_id": session.id,
+            "title": title,
+            "body": body,
+            "ts": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+        }));
+
+        let subs = self.auth.push_subscriptions();
+        if subs.is_empty() {
+            return;
+        }
+        let Some(vapid) = self.auth.vapid(self.vapid_subject.clone()) else { return };
+        let payload = serde_json::json!({
+            "title": note["title"],
+            "body": note["body"],
+            "kind": note["kind"],
+            "pty_id": note["pty_id"],
+            "tag": format!("ghost-mux-{}", session.id),
+            "url": format!("/?pty={}", session.id),
+            "ts": note["ts"],
+        })
+        .to_string();
+        let auth = self.auth.clone();
+        thread::spawn(move || {
+            for sub in subs {
+                match push::send(&vapid, &sub, payload.as_bytes(), "high") {
+                    Ok(()) => {}
+                    Err(push::SendError::Gone) => {
+                        auth.remove_subscription(&sub.endpoint);
+                    }
+                    Err(push::SendError::Other(e)) => eprintln!("push to {}: {}", sub.label, e),
+                }
+            }
+        });
     }
 
     fn session(&self, pty_id: &str) -> Option<Arc<PtySession>> {
@@ -465,6 +539,9 @@ impl ServerState {
 
                 let seq = self.next_pty_id.fetch_add(1, Ordering::SeqCst);
                 let id = format!("{}-{}", self.instance, seq);
+                let hook_token = crypto::random_token::<16>();
+                // notify.sh posts to "$GHOST_MUX_HOOK_URL/<event>".
+                let hook_url = format!("http://{}:{}/hook/{}/{}", self.hook_host, self.port, id, hook_token);
 
                 let mut cmd = match command_args {
                     Some(ref args) if !args.is_empty() => {
@@ -487,9 +564,9 @@ impl ServerState {
                 cmd.env("COLORTERM", "truecolor");
                 cmd.env("COLUMNS", cols.to_string());
                 cmd.env("LINES", rows.to_string());
-                cmd.env("GHOST_MUX_HOOK_URL", &format!("http://127.0.0.1:{}/hook/{}", self.port, id));
+                cmd.env("GHOST_MUX_HOOK_URL", &hook_url);
                 cmd.env("GHOST_MUX_TERMINAL_ID", &id);
-                cmd.env("SUPERSET_HOST_AGENT_HOOK_URL", &format!("http://127.0.0.1:{}/hook/{}", self.port, id));
+                cmd.env("SUPERSET_HOST_AGENT_HOOK_URL", &hook_url);
                 cmd.env("SUPERSET_TERMINAL_ID", &id);
                 cmd.env("SUPERSET_WORKSPACE_ID", "1");
                 cmd.env("SUPERSET_TAB_ID", &id);
@@ -508,6 +585,7 @@ impl ServerState {
                         cols: cols.min(u16::MAX as usize) as u16,
                         rows: rows.min(u16::MAX as usize) as u16,
                         cwd: cwd_str.unwrap_or(".").to_string(),
+                        hook_token,
                     },
                     self.bus.clone(),
                 )?;
@@ -745,40 +823,55 @@ impl ServerState {
     }
 }
 
-// Handles dynamic agent callbacks
-fn handle_hook(path: &str, req_body: &str, server_state: &ServerState) -> Result<(), String> {
+/// Agent lifecycle callbacks: `POST /hook/<pty_id>/<token>/<event>`, where the
+/// prefix is the session's `GHOST_MUX_HOOK_URL`. Without auth, the older
+/// `/hook/<pty_id>/<event>` form is accepted too. The event may also be given
+/// as `eventType` in a JSON body.
+fn handle_hook(path: &str, req_body: &str, server_state: &ServerState) -> Result<(), (u16, String)> {
+    let bad = |msg: &str| (400u16, msg.to_string());
+    let path = path.split('?').next().unwrap_or(path);
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() || segments[0] != "hook" {
-        return Err("Not a hook endpoint".into());
+    if segments.first() != Some(&"hook") {
+        return Err(bad("Not a hook endpoint"));
     }
+    let pty_id = segments.get(1).ok_or_else(|| bad("Missing terminal/pty id in hook path"))?;
+    let pty = server_state
+        .session(pty_id)
+        .ok_or_else(|| (404, format!("PTY session {} not found for hook", pty_id)))?;
 
-    let pty_id = segments.get(1).ok_or("Missing terminal/pty id in hook path")?.to_string();
-    let mut event = segments.get(2).map(|s| s.to_string());
-
-    // Extract event type from JSON body if not present in path or as validation
+    let event_segment = match segments.get(2) {
+        Some(token) if crypto::constant_time_eq(token.as_bytes(), pty.hook_token.as_bytes()) => segments.get(3),
+        other if !server_state.auth.enabled => other,
+        _ => return Err((403, "Missing or wrong hook token".to_string())),
+    };
+    let mut event = event_segment.map(|s| s.to_string());
     if event.is_none() && !req_body.trim().is_empty() {
         if let Ok(v) = serde_json::from_str::<Value>(req_body) {
-            if let Some(ev) = v.get("eventType").and_then(|x| x.as_str()) {
-                event = Some(ev.to_string());
-            }
+            event = v.get("eventType").and_then(|x| x.as_str()).map(|s| s.to_string());
         }
     }
-
-    let event_name = event.ok_or("Missing hook event type")?;
-    let normalized = normalize_event(&event_name);
-
-    match server_state.session(&pty_id) {
-        Some(pty) => {
-            pty.set_agent_event(normalized);
-            Ok(())
+    let event_name = event.ok_or_else(|| bad("Missing hook event type"))?;
+    // Events we don't track (e.g. tool use noise) are accepted and ignored.
+    if let Some(normalized) = normalize_event(&event_name) {
+        if let Some(kind) = pty.set_agent_event(normalized) {
+            server_state.notify(&pty, kind);
         }
-        None => Err(format!("PTY session {} not found for hook", pty_id)),
     }
+    Ok(())
 }
 
-const INDEX_HTML: &[u8] = include_bytes!("../../web/dist/index.html");
-const APP_JS: &[u8] = include_bytes!("../../web/dist/app.js");
-const STYLE_CSS: &[u8] = include_bytes!("../../web/dist/style.css");
+/// The web dashboard, built into `web/dist` by `npm run build` in `web/`.
+const STATIC_FILES: &[(&str, &str, &[u8])] = &[
+    ("index.html", "text/html; charset=utf-8", include_bytes!("../../web/dist/index.html")),
+    ("app.js", "application/javascript", include_bytes!("../../web/dist/app.js")),
+    ("style.css", "text/css", include_bytes!("../../web/dist/style.css")),
+    ("sw.js", "application/javascript", include_bytes!("../../web/dist/sw.js")),
+    ("manifest.webmanifest", "application/manifest+json", include_bytes!("../../web/dist/manifest.webmanifest")),
+    ("favicon.svg", "image/svg+xml", include_bytes!("../../web/dist/favicon.svg")),
+    ("icon-192.png", "image/png", include_bytes!("../../web/dist/icon-192.png")),
+    ("icon-512.png", "image/png", include_bytes!("../../web/dist/icon-512.png")),
+    ("apple-touch-icon.png", "image/png", include_bytes!("../../web/dist/apple-touch-icon.png")),
+];
 
 // HTTP Connection handling
 fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
@@ -827,15 +920,24 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
     }
 
     if is_options {
-        let response = "HTTP/1.1 200 OK\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n";
+        let response = "HTTP/1.1 200 OK\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\n\r\n";
         let _ = stream.write_all(response.as_bytes());
         return;
     }
 
+    let request_info = RequestInfo { headers: &headers };
+
     if is_get {
         let file_path = path.split('?').next().unwrap_or("/");
 
+        if file_path == "/auth/status" {
+            let reply = server_state.auth.handle(file_path, &request_info, &Value::Null);
+            send_reply(stream, reply.status, &reply.body, reply.set_cookie.as_deref());
+            return;
+        }
+
         if file_path == "/ws" || file_path == "/events" {
+            let authorized = server_state.auth.authenticate(&request_info).is_some();
             let leftover = reader.buffer().to_vec();
             let Some(key) = header_value(&headers, "sec-websocket-key") else {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 27\r\n\r\nExpected a WebSocket upgrade");
@@ -848,6 +950,12 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
                     return;
                 }
             };
+            if !authorized {
+                // Upgrading first lets the page tell "log in again" from "server down".
+                let _ = conn.send_text(r#"{"type":"error","code":"unauthorized"}"#);
+                conn.close(CLOSE_UNAUTHORIZED, "login required");
+                return;
+            }
 
             if file_path == "/events" {
                 serve_events(conn, ws_reader, server_state);
@@ -870,30 +978,13 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
             return;
         }
 
-        if file_path.contains("..") {
-            send_html_response(stream, 403, "Forbidden", "<h1>403 Forbidden</h1>");
-            return;
-        }
-
-        let target_file = if file_path == "/" {
-            "index.html"
-        } else {
-            file_path.strip_prefix('/').unwrap_or(file_path)
+        let target_file = match file_path {
+            "/" | "/index.html" => "index.html",
+            other => other.strip_prefix('/').unwrap_or(other),
         };
-
-        match target_file {
-            "index.html" => {
-                send_file_response(stream, 200, "OK", "text/html", INDEX_HTML);
-            }
-            "app.js" => {
-                send_file_response(stream, 200, "OK", "application/javascript", APP_JS);
-            }
-            "style.css" => {
-                send_file_response(stream, 200, "OK", "text/css", STYLE_CSS);
-            }
-            _ => {
-                send_html_response(stream, 404, "Not Found", "<h1>404 Not Found</h1>");
-            }
+        match STATIC_FILES.iter().find(|(name, _, _)| *name == target_file) {
+            Some((_, mime, content)) => send_file_response(stream, 200, "OK", mime, content),
+            None => send_html_response(stream, 404, "Not Found", "<h1>404 Not Found</h1>"),
         }
         return;
     }
@@ -913,16 +1004,31 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
 
     let req_body = String::from_utf8_lossy(&body_buf);
 
-    // Check if it's an agent lifecycle hook endpoint
+    // Agent lifecycle hooks authenticate with the session's hook token instead.
     if path.starts_with("/hook/") {
         match handle_hook(&path, &req_body, &server_state) {
-            Ok(_) => {
-                send_response(stream, 200, "OK", &serde_json::json!({ "success": true }));
-            }
-            Err(err) => {
-                send_response(stream, 400, "Bad Request", &serde_json::json!({ "error": err }));
-            }
+            Ok(_) => send_reply(stream, 200, &serde_json::json!({ "success": true }), None),
+            Err((code, err)) => send_reply(stream, code, &serde_json::json!({ "error": err }), None),
         }
+        return;
+    }
+
+    let json_body: Value = serde_json::from_slice(&body_buf).unwrap_or(Value::Null);
+    let route = path.split('?').next().unwrap_or(&path);
+    if route.starts_with("/auth/") {
+        let reply = server_state.auth.handle(route, &request_info, &json_body);
+        send_reply(stream, reply.status, &reply.body, reply.set_cookie.as_deref());
+        return;
+    }
+
+    if server_state.auth.authenticate(&request_info).is_none() {
+        send_reply(stream, 401, &serde_json::json!({ "status": "error", "error": "Not logged in", "code": "unauthorized" }), None);
+        return;
+    }
+
+    if route.starts_with("/push/") {
+        let (code, body) = handle_push(route, &request_info, &json_body, &server_state);
+        send_reply(stream, code, &body, None);
         return;
     }
 
@@ -962,13 +1068,108 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
     }
 }
 
+/// `/push/*`: Web Push setup for the logged-in user's devices.
+fn handle_push(route: &str, req: &RequestInfo, body: &Value, state: &ServerState) -> (u16, Value) {
+    let ok = |v: Value| (200, v);
+    let err = |code: u16, msg: &str| (code, serde_json::json!({ "status": "error", "error": msg }));
+    let endpoint = body
+        .get("endpoint")
+        .or_else(|| body.get("subscription").and_then(|s| s.get("endpoint")))
+        .and_then(|e| e.as_str())
+        .unwrap_or("")
+        .to_string();
+    match route {
+        "/push/config" => {
+            let Some(vapid) = state.auth.vapid(state.vapid_subject.clone()) else {
+                return err(500, "push key unavailable");
+            };
+            let subscribed = !endpoint.is_empty() && state.auth.push_subscriptions().iter().any(|s| s.endpoint == endpoint);
+            ok(serde_json::json!({ "status": "success", "public_key": vapid.public_key(), "subscribed": subscribed }))
+        }
+        "/push/subscribe" => {
+            let sub = body.get("subscription").unwrap_or(&Value::Null);
+            let key = |name: &str| sub.get("keys").and_then(|k| k.get(name)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let label = body
+                .get("label")
+                .and_then(|l| l.as_str())
+                .map(|l| l.chars().take(60).collect())
+                .unwrap_or_else(|| req.header("user-agent").unwrap_or_default().chars().take(60).collect());
+            let subscription = push::Subscription {
+                endpoint,
+                p256dh: key("p256dh"),
+                auth: key("auth"),
+                label,
+                created_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            };
+            match state.auth.add_subscription(subscription) {
+                Ok(()) => ok(serde_json::json!({ "status": "success" })),
+                Err(e) => err(400, &e),
+            }
+        }
+        "/push/unsubscribe" => {
+            state.auth.remove_subscription(&endpoint);
+            ok(serde_json::json!({ "status": "success" }))
+        }
+        "/push/test" => {
+            let Some(vapid) = state.auth.vapid(state.vapid_subject.clone()) else {
+                return err(500, "push key unavailable");
+            };
+            let Some(sub) = state.auth.push_subscriptions().into_iter().find(|s| s.endpoint == endpoint) else {
+                return err(404, "This device is not subscribed");
+            };
+            let payload = serde_json::json!({
+                "title": "Ghost-mux notifications work",
+                "body": "You'll hear from this server when an agent finishes or needs you.",
+                "kind": "test",
+                "tag": "ghost-mux-test",
+                "url": "/",
+            })
+            .to_string();
+            match push::send(&vapid, &sub, payload.as_bytes(), "normal") {
+                Ok(()) => ok(serde_json::json!({ "status": "success" })),
+                Err(push::SendError::Gone) => {
+                    state.auth.remove_subscription(&sub.endpoint);
+                    err(410, "The push service says this subscription has expired; enable notifications again")
+                }
+                Err(push::SendError::Other(e)) => err(502, &e),
+            }
+        }
+        _ => err(404, "Unknown push endpoint"),
+    }
+}
+
+fn status_text(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        410 => "Gone",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "Error",
+    }
+}
+
+/// A JSON response that must not be cached, optionally setting a cookie.
+fn send_reply(mut stream: TcpStream, code: u16, body: &Value, set_cookie: Option<&str>) {
+    let body_str = body.to_string();
+    let cookie = set_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
+    let response = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{}Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n\r\n{}",
+        code, status_text(code), body_str.len(), cookie, body_str
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
 fn send_response(mut stream: TcpStream, status_code: u16, status_text: &str, body: &Value) {
     let body_str = match serde_json::to_string(body) {
         Ok(s) => s,
         Err(_) => "{\"status\":\"error\",\"error\":\"Serialization failure\"}".to_string(),
     };
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n\r\n{}",
         status_code, status_text, body_str.len(), body_str
     );
     let _ = stream.write_all(response.as_bytes());
@@ -976,7 +1177,7 @@ fn send_response(mut stream: TcpStream, status_code: u16, status_text: &str, bod
 
 fn send_file_response(mut stream: TcpStream, status_code: u16, status_text: &str, mime_type: &str, content: &[u8]) {
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         status_code, status_text, mime_type, content.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -991,13 +1192,7 @@ fn send_html_response(mut stream: TcpStream, status_code: u16, status_text: &str
     let _ = stream.write_all(response.as_bytes());
 }
 
-/// Value of a request header, matched case-insensitively.
-fn header_value(headers: &[String], name: &str) -> Option<String> {
-    headers.iter().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
-    })
-}
+use auth::header_value;
 
 /// A query-string parameter of the request path (values here are plain ids and numbers).
 fn query_param(path: &str, name: &str) -> Option<String> {
@@ -1025,8 +1220,17 @@ fn serve_events(conn: Arc<ws::WsConn>, mut reader: ws::WsReader, state: Arc<Serv
     });
 
     let mut seen: Option<u64> = None;
+    // Only notifications raised after this tab connected.
+    let mut last_note = bus.last_note_id();
     loop {
         let version = bus.version();
+        let notes = bus.notes_after(last_note);
+        if let Some(newest) = notes.last().and_then(|n| n["id"].as_u64()) {
+            last_note = newest;
+        }
+        if notes.iter().any(|note| conn.send_text(&note.to_string()).is_err()) {
+            break;
+        }
         let message = if seen != Some(version) {
             seen = Some(version);
             serde_json::json!({
@@ -1055,39 +1259,123 @@ fn serve_events(conn: Arc<ws::WsConn>, mut reader: ws::WsReader, state: Arc<Serv
 }
 
 
+const USAGE: &str = "ghost-mux-server [options]
+
+  -p, --port <port>          Port to listen on (default 3030)
+  -h, --host <addr>          Address to bind (default 127.0.0.1)
+      --data-dir <dir>       Where the access key, passkeys and push subscriptions
+                             are kept (default ~/.ghost-mux/server)
+      --access-key <key>     Use this access key instead of the stored one
+                             (also GHOST_MUX_ACCESS_KEY)
+      --reset-access-key     Make a new access key and sign every browser out
+      --no-auth              Serve without any login (only on a trusted network!)
+      --vapid-subject <uri>  Contact for push services, mailto: or https:
+                             (also GHOST_MUX_VAPID_SUBJECT)
+      --no-agent-hooks       Don't install agent lifecycle hooks (Claude Code,
+                             Gemini, Cursor, OpenCode, Pi) on start
+      --help                 Show this help
+";
+
+fn default_data_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".ghost-mux").join("server"))
+        .unwrap_or_else(|| PathBuf::from(".ghost-mux-server"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut port = 3030;
     let mut host = "127.0.0.1".to_string();
+    let mut data_dir = std::env::var_os("GHOST_MUX_DATA_DIR").map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let mut access_key = std::env::var("GHOST_MUX_ACCESS_KEY").ok();
+    let mut reset_key = false;
+    let mut auth_enabled = true;
+    let mut install_hooks = true;
+    let mut vapid_subject =
+        std::env::var("GHOST_MUX_VAPID_SUBJECT").unwrap_or_else(|_| "mailto:ghost-mux@example.com".to_string());
 
-    // Command line args parser
     let mut i = 1;
+    let value = |i: &mut usize| -> Option<String> {
+        *i += 1;
+        args.get(*i).cloned()
+    };
     while i < args.len() {
         match args[i].as_str() {
             "--port" | "-p" => {
-                if i + 1 < args.len() {
-                    if let Ok(p) = args[i + 1].parse::<u16>() {
-                        port = p;
-                    }
-                    i += 1;
+                if let Some(p) = value(&mut i).and_then(|v| v.parse::<u16>().ok()) {
+                    port = p;
                 }
             }
             "--host" | "-h" => {
-                if i + 1 < args.len() {
-                    host = args[i + 1].clone();
-                    i += 1;
+                if let Some(h) = value(&mut i) {
+                    host = h;
                 }
             }
-            _ => {}
+            "--data-dir" => {
+                if let Some(d) = value(&mut i) {
+                    data_dir = PathBuf::from(d);
+                }
+            }
+            "--access-key" => access_key = value(&mut i),
+            "--reset-access-key" => reset_key = true,
+            "--no-auth" => auth_enabled = false,
+            "--no-agent-hooks" => install_hooks = false,
+            "--vapid-subject" => {
+                if let Some(v) = value(&mut i) {
+                    vapid_subject = v;
+                }
+            }
+            "--help" => {
+                print!("{USAGE}");
+                return;
+            }
+            other => eprintln!("Ignoring unknown argument {other:?} (see --help)"),
         }
         i += 1;
+    }
+
+    let auth = match Auth::open(AuthOptions { enabled: auth_enabled, data_dir, access_key, reset_key }) {
+        Ok(auth) => Arc::new(auth),
+        Err(e) => {
+            eprintln!("Cannot load server state: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if install_hooks {
+        match agent_hooks::install(&agent_hooks::default_targets()) {
+            Ok(()) => println!("Agent hooks installed (~/.ghost-mux/hooks/notify.sh); --no-agent-hooks skips this"),
+            Err(e) => eprintln!("Could not install agent hooks: {e}"),
+        }
     }
 
     let listener_addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&listener_addr).expect("Failed to bind TCP listener");
     println!("Headless IDE server running on http://{}", listener_addr);
 
-    let state = Arc::new(ServerState::new(port));
+    let browse_host = match host.as_str() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    };
+    if auth.enabled {
+        let key = auth.access_key();
+        println!();
+        println!("  Access key: {key}");
+        println!("  Open:       http://{browse_host}:{port}/#key={key}");
+        println!("  (kept in {}; --reset-access-key replaces it)", auth.state_path().display());
+        println!();
+        println!("  Phones need HTTPS for login with Face ID / fingerprint, install to home screen");
+        println!("  and notifications, e.g. `tailscale serve --bg {port}` or a Cloudflare tunnel.");
+    } else {
+        println!("WARNING: --no-auth: anyone who can reach this address gets a shell.");
+    }
+
+    let hook_host = match host.as_str() {
+        "0.0.0.0" | "::" | "[::]" | "localhost" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    };
+    let state = Arc::new(ServerState::new(port, hook_host, auth, vapid_subject));
 
     for stream in listener.incoming() {
         if let Ok(stream) = stream {
@@ -1151,9 +1439,17 @@ mod tests {
 
     // Helper to spin up a server instance on a random port for testing
     fn spawn_test_server() -> u16 {
+        spawn_test_server_with(false).0
+    }
+
+    /// A server with its own throwaway state; with `auth`, the key is "test-key".
+    fn spawn_test_server_with(auth: bool) -> (u16, Arc<ServerState>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = Arc::new(ServerState::new(port));
+        let dir = std::env::temp_dir().join(format!("ghost_mux_server_state_{}_{}", std::process::id(), port));
+        let auth = Arc::new(Auth::for_tests(auth, &dir, "test-key"));
+        let state = Arc::new(ServerState::new(port, "127.0.0.1".into(), auth, "mailto:test@example.com".into()));
+        let shared = state.clone();
         
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1165,7 +1461,7 @@ mod tests {
                 }
             }
         });
-        port
+        (port, shared)
     }
 
     #[test]
@@ -1352,11 +1648,16 @@ mod tests {
 
     impl TestWs {
         fn connect(port: u16, path: &str) -> TestWs {
+            Self::connect_with(port, path, &[])
+        }
+
+        fn connect_with(port: u16, path: &str, headers: &[&str]) -> TestWs {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let extra: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
             let request = format!(
-                "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-                path, port
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                path, port, extra
             );
             stream.write_all(request.as_bytes()).unwrap();
             let mut head = Vec::new();
@@ -1642,5 +1943,130 @@ mod tests {
         viewer.output_until("done-7");
         assert_eq!(viewer.recv_type("exit")["type"], "exit");
         assert_eq!(viewer.close_code(), sessions::CLOSE_EXITED);
+    }
+
+    // --- Auth & notifications ---
+
+    /// A raw HTTP request; returns the status code and body.
+    fn http(port: u16, method: &str, path: &str, headers: &[&str], body: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let extra: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let response = String::from_utf8_lossy(&raw).into_owned();
+        let code = response.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = response.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+        (code, body)
+    }
+
+    fn rpc_body(method: &str) -> String {
+        serde_json::json!({ "method": method, "params": {} }).to_string()
+    }
+
+    #[test]
+    fn test_auth_guards_api_and_sockets_but_not_the_app_shell() {
+        let (port, _state) = spawn_test_server_with(true);
+
+        // The page, its service worker and manifest load without a login.
+        for path in ["/", "/sw.js", "/manifest.webmanifest", "/icon-192.png"] {
+            assert_eq!(http(port, "GET", path, &[], "").0, 200, "{path}");
+        }
+        let (code, body) = http(port, "GET", "/auth/status", &[], "");
+        assert_eq!(code, 200);
+        let status: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["authenticated"], false);
+
+        assert_eq!(http(port, "POST", "/api", &[], &rpc_body("pty.list")).0, 401);
+        assert_eq!(http(port, "POST", "/push/config", &[], "{}").0, 401);
+        assert_eq!(http(port, "POST", "/api", &["Authorization: Bearer wrong"], &rpc_body("pty.list")).0, 401);
+        assert_eq!(http(port, "POST", "/api", &["Authorization: Bearer test-key"], &rpc_body("pty.list")).0, 200);
+
+        let mut ws = TestWs::connect(port, "/events");
+        assert_eq!(ws.recv_json()["code"], "unauthorized");
+        assert_eq!(ws.close_code(), CLOSE_UNAUTHORIZED);
+
+        // Logging in with the key gives a cookie that opens the API.
+        let origin = format!("Origin: http://127.0.0.1:{port}");
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = r#"{"key":"test-key"}"#;
+        write!(
+            stream,
+            "POST /auth/login HTTP/1.1\r\nHost: x\r\n{origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let cookie = response
+            .lines()
+            .find_map(|l| l.strip_prefix("Set-Cookie: "))
+            .and_then(|c| c.split(';').next())
+            .expect("session cookie")
+            .to_string();
+        let cookie_header = format!("Cookie: {cookie}");
+        assert_eq!(http(port, "POST", "/api", &[&cookie_header, &origin], &rpc_body("pty.list")).0, 200);
+        let (code, body) = http(port, "POST", "/push/config", &[&cookie_header, &origin], "{}");
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["public_key"].as_str().unwrap().len(), 87);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_agent_hooks_raise_notifications_on_the_event_feed() {
+        let (port, state) = spawn_test_server_with(true);
+        let bearer = "Authorization: Bearer test-key";
+        let (_, body) = http(port, "POST", "/api", &[bearer], &serde_json::json!({ "method": "pty.spawn", "params": { "command": ["/bin/sh"] } }).to_string());
+        let pty_id = serde_json::from_str::<Value>(&body).unwrap()["result"]["pty_id"].as_str().unwrap().to_string();
+        let token = state.session(&pty_id).unwrap().hook_token.clone();
+
+        // The hook URL reaches programs in the terminal.
+        let (_, body) = http(port, "POST", "/api", &[bearer], &serde_json::json!({ "method": "pty.write", "params": { "pty_id": pty_id, "input": "echo \"url=$GHOST_MUX_HOOK_URL\"\n" } }).to_string());
+        assert!(body.contains("success"));
+        let expected = format!("url=http://127.0.0.1:{port}/hook/{pty_id}/{token}");
+        let mut found = false;
+        for _ in 0..50 {
+            let (_, out) = http(port, "POST", "/api", &[bearer], &serde_json::json!({ "method": "pty.read", "params": { "pty_id": pty_id, "since": 0 } }).to_string());
+            if serde_json::from_str::<Value>(&out).unwrap()["result"]["output"].as_str().unwrap_or("").contains(&expected) {
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(found, "GHOST_MUX_HOOK_URL not visible in the terminal");
+
+        let mut events = TestWs::connect_with(port, "/events", &[bearer]);
+        events.recv_type("sessions");
+
+        // Without the session's token, hooks are refused when auth is on.
+        assert_eq!(http(port, "POST", &format!("/hook/{pty_id}/Stop"), &[], "").0, 403);
+        assert_eq!(http(port, "POST", &format!("/hook/{pty_id}/nottoken/Stop"), &[], "").0, 403);
+
+        let hook = |event: &str| http(port, "POST", &format!("/hook/{pty_id}/{token}/{event}"), &[], "").0;
+        // A session that starts and ends without a turn is not news; a turn is.
+        assert_eq!(hook("UserPromptSubmit"), 200);
+        assert_eq!(hook("PostToolUse"), 200);
+        assert_eq!(hook("PermissionRequest"), 200);
+        let note = events.recv_type("notify");
+        assert_eq!(note["kind"], "needs_input");
+        assert_eq!(note["pty_id"], pty_id.as_str());
+        assert!(note["title"].as_str().unwrap().ends_with("needs your input"));
+        // The same alert again right away is dropped; finishing the turn is not.
+        assert_eq!(hook("PermissionRequest"), 200);
+        assert_eq!(hook("Stop"), 200);
+        let note = events.recv_type("notify");
+        assert_eq!(note["kind"], "finished", "duplicate needs_input was not debounced: {note}");
+        // Ending the session right after the turn doesn't notify again.
+        assert_eq!(hook("SessionEnd"), 200);
+        assert_eq!(hook("Start"), 200);
+        assert_eq!(hook("Stop"), 200);
+        assert_eq!(events.recv_type("notify")["kind"], "finished");
+
+        http(port, "POST", "/api", &[bearer], &serde_json::json!({ "method": "pty.close", "params": { "pty_id": pty_id } }).to_string());
     }
 }

@@ -36,6 +36,7 @@ pub const RPC_CLIENT: u64 = 0;
 pub const CLOSE_EXITED: u16 = 4000;
 pub const CLOSE_NOT_FOUND: u16 = 4404;
 pub const CLOSE_TERMINATED: u16 = 4410;
+pub const CLOSE_UNAUTHORIZED: u16 = 4401;
 
 // --- DEC private mode tracking ---------------------------------------------
 
@@ -234,14 +235,46 @@ pub fn utf8_safe_len(bytes: &[u8]) -> usize {
 pub struct EventBus {
     version: Mutex<u64>,
     changed: Condvar,
+    /// Recent notifications, oldest first, each with an increasing id.
+    notes: Mutex<VecDeque<(u64, Value)>>,
 }
+
+/// Notifications kept for `/events` viewers that are momentarily behind.
+const NOTES_KEPT: usize = 50;
 
 impl EventBus {
     pub fn new() -> Self {
         Self {
             version: Mutex::new(0),
             changed: Condvar::new(),
+            notes: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Adds a notification (its `id` is filled in) and wakes `/events` viewers.
+    pub fn push_note(&self, mut note: Value) -> Value {
+        {
+            let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+            let id = notes.back().map(|(id, _)| id + 1).unwrap_or(1);
+            note["id"] = json!(id);
+            notes.push_back((id, note.clone()));
+            while notes.len() > NOTES_KEPT {
+                notes.pop_front();
+            }
+        }
+        self.bump();
+        note
+    }
+
+    /// Id of the newest notification (0 if none yet).
+    pub fn last_note_id(&self) -> u64 {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).back().map(|(id, _)| *id).unwrap_or(0)
+    }
+
+    /// Notifications newer than `after`.
+    pub fn notes_after(&self, after: u64) -> Vec<Value> {
+        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        notes.iter().filter(|(id, _)| *id > after).map(|(_, n)| n.clone()).collect()
     }
 
     pub fn bump(&self) {
@@ -281,6 +314,27 @@ struct Meta {
     last_event: Option<String>,
 }
 
+/// What an agent lifecycle event means for the person watching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attention {
+    /// The agent finished its turn.
+    Finished,
+    /// The agent is waiting for an answer or an approval.
+    NeedsInput,
+}
+
+impl Attention {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Attention::Finished => "finished",
+            Attention::NeedsInput => "needs_input",
+        }
+    }
+}
+
+/// Repeated "needs input" alerts within this window are dropped.
+const ATTENTION_DEBOUNCE: Duration = Duration::from_secs(3);
+
 struct SessionState {
     scrollback: Scrollback,
     /// Shared position of `pty.read` callers that pass no `since`.
@@ -293,6 +347,9 @@ struct SessionState {
     viewers: HashMap<u64, Option<(u16, u16)>>,
     /// Whose size the PTY has; the viewer that last typed or focused wins.
     size_owner: Option<u64>,
+    /// An agent is working on a turn (between Start and Stop).
+    agent_busy: bool,
+    last_attention: Option<(Attention, Instant)>,
 }
 
 pub struct SpawnOptions {
@@ -302,11 +359,15 @@ pub struct SpawnOptions {
     pub cols: u16,
     pub rows: u16,
     pub cwd: String,
+    pub hook_token: String,
 }
 
 pub struct PtySession {
     pub id: String,
     pub cwd: String,
+    /// Secret part of this session's hook URL, so only programs running in it
+    /// (which see it in `GHOST_MUX_HOOK_URL`) can report agent events.
+    pub hook_token: String,
     seq: u64,
     created_at: u64,
     state: Mutex<SessionState>,
@@ -342,6 +403,7 @@ impl PtySession {
         let session = Arc::new(PtySession {
             id: opts.id,
             cwd: opts.cwd,
+            hook_token: opts.hook_token,
             seq: opts.seq,
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -361,6 +423,8 @@ impl PtySession {
                 terminated: false,
                 viewers: HashMap::new(),
                 size_owner: None,
+                agent_busy: false,
+                last_attention: None,
             }),
             changed: Condvar::new(),
             input: Mutex::new(input_tx),
@@ -440,19 +504,58 @@ impl PtySession {
             .map_err(|_| "Terminal input is closed".to_string())
     }
 
-    /// Records an agent lifecycle event (already normalized).
-    pub fn set_agent_event(&self, event: &str) {
+    /// Records an agent lifecycle event (already normalized: Start, Stop or
+    /// PermissionRequest) and says whether it deserves the user's attention.
+    pub fn set_agent_event(&self, event: &str) -> Option<Attention> {
         let mut st = self.lock();
         st.meta.last_event = Some(event.to_string());
-        if event == "Start" {
-            st.meta.running_agent = Some("ActiveAgent".to_string());
-        } else if event == "Stop" {
-            st.meta.running_agent = None;
+        let attention = match event {
+            "Start" => {
+                st.meta.running_agent = Some("ActiveAgent".to_string());
+                st.agent_busy = true;
+                None
+            }
+            "Stop" => {
+                st.meta.running_agent = None;
+                // A session that ends right after a finished turn is not news.
+                std::mem::replace(&mut st.agent_busy, false).then_some(Attention::Finished)
+            }
+            "PermissionRequest" => Some(Attention::NeedsInput),
+            _ => None,
+        };
+        // Agents can ask again in quick succession (one hook per tool call);
+        // "finished" is already limited to once per turn by `agent_busy`.
+        let attention = attention.filter(|kind| {
+            let repeat = *kind == Attention::NeedsInput
+                && matches!(st.last_attention, Some((last, at)) if last == *kind && at.elapsed() < ATTENTION_DEBOUNCE);
+            !repeat
+        });
+        if let Some(kind) = attention {
+            st.last_attention = Some((kind, Instant::now()));
         }
         st.meta_version += 1;
         drop(st);
         self.changed.notify_all();
         self.bus.bump();
+        attention
+    }
+
+    /// Name of the program in the foreground of this terminal (e.g. "claude"),
+    /// unless it is just the shell.
+    pub fn foreground_program(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            let pid = self.master.lock().ok()?.process_group_leader()?;
+            let out = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let name = name.rsplit('/').next().unwrap_or("").trim_start_matches('-').to_string();
+            let shells = ["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "login"];
+            (!name.is_empty() && !shells.contains(&name.as_str())).then_some(name)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     pub fn resize_from_rpc(&self, cols: u16, rows: u16) -> Result<(), String> {
