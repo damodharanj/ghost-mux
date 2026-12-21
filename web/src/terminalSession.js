@@ -7,6 +7,7 @@
 
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
+import { reportUnauthorized } from './security';
 
 const THEME = {
   background: '#1e1f22',
@@ -33,6 +34,7 @@ const MAX_RETRY_MS = 5000;
 const CLOSE_EXITED = 4000;
 const CLOSE_NOT_FOUND = 4404;
 const CLOSE_TERMINATED = 4410;
+const CLOSE_UNAUTHORIZED = 4401;
 
 const encoder = new TextEncoder();
 const liveSessions = new Set();
@@ -49,6 +51,11 @@ if (typeof window !== 'undefined') {
   window.addEventListener('online', checkAllSessions);
   window.addEventListener('pageshow', checkAllSessions);
   window.addEventListener('focus', checkAllSessions);
+}
+
+/** Reconnects every terminal now (e.g. right after logging in again). */
+export function reconnectAllSessions() {
+  checkAllSessions();
 }
 
 /** The per-run counter at the end of a server PTY id, for display. */
@@ -420,6 +427,14 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
       if (event.code === CLOSE_EXITED) return end('exited');
       if (event.code === CLOSE_NOT_FOUND) return end('not_found');
       if (event.code === CLOSE_TERMINATED) return end('closed');
+      if (event.code === CLOSE_UNAUTHORIZED) {
+        // Keeps retrying (slowly) until the user signs in again.
+        reportUnauthorized();
+        setStatus('Locked — sign in to continue', 'warn');
+        retryDelay = MAX_RETRY_MS;
+        retryTimer = setTimeout(connect, retryDelay);
+        return;
+      }
       setStatus('Reconnecting…', 'warn');
       retryTimer = setTimeout(connect, retryDelay);
       retryDelay = Math.min(retryDelay * 2, MAX_RETRY_MS);
@@ -456,6 +471,8 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ method: 'pty.write', params: { pty_id: ptyId, input: data } }),
+    }).then((r) => {
+      if (r.status === 401) reportUnauthorized();
     }).catch((err) => console.error('PTY write failed', err));
   };
 

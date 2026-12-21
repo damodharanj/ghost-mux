@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useContext, createContext } from 'react';
 import { createTerminalSession, shortPtyId, wsBaseUrl } from './terminalSession';
+import { hasPushSubscription, reportUnauthorized, setAppBadge, showLocalNotification } from './security';
 
 // --- Workspace Layout tree node representation ---
 class LayoutNode {
@@ -899,6 +900,7 @@ function TabContentRenderer({ tab, nodeId, onOpenFile }) {
 
 // --- Component: Workspace Panel Leaf ---
 function WorkspaceLeaf({ node, activePanelId, setActivePanelId, onSplit, onClosePanel, onTabChange, onAddTab, onCloseTab, onOpenFile }) {
+  const { attention } = useContext(WorkspaceContext);
   const isActive = activePanelId === node.id;
   const activeTab = node.tabs[node.activeTabIndex];
   const [showDropdown, setShowDropdown] = useState(false);
@@ -947,6 +949,9 @@ function WorkspaceLeaf({ node, activePanelId, setActivePanelId, onSplit, onClose
                   onTabChange(node.id, idx);
                 }}
               >
+                {tab.type === 'terminal' && attention[tab.data.ptyId] && (
+                  <span className={`attention-dot attention-${attention[tab.data.ptyId]}`} title={ATTENTION_LABEL[attention[tab.data.ptyId]]} />
+                )}
                 <span className="tab-title">{tab.title}</span>
                 <span
                   className="tab-close"
@@ -1110,8 +1115,28 @@ function WorkspaceNode({ node, activePanelId, setActivePanelId, onSplit, onClose
   );
 }
 
+const ATTENTION_LABEL = { finished: 'Finished', needs_input: 'Needs input' };
+
+// --- Component: agent notification toasts ---
+function Toasts({ toasts, onOpen, onDismiss }) {
+  if (toasts.length === 0) return null;
+  return (
+    <div className="toast-stack" role="status" aria-live="polite">
+      {toasts.map((t) => (
+        <div key={t.id} className={`toast toast-${t.kind}`}>
+          <button type="button" className="toast-body" onClick={() => onOpen(t)}>
+            <span className="toast-title">{t.title}</span>
+            <span className="toast-text">{t.body}</span>
+          </button>
+          <button type="button" className="toast-close" aria-label="Dismiss" onClick={() => onDismiss(t.id)}>✕</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // --- Main Application Shell ---
-function App() {
+function App({ onOpenSettings }) {
   // Connection and Settings
   const [serverUrl, setServerUrl] = useState(() => {
     const saved = localStorage.getItem('ghost_mux_server_url');
@@ -1122,6 +1147,11 @@ function App() {
   const [isConnected, setIsConnected] = useState(false);
   const [sessions, setSessions] = useState([]);
   const [ptyStatus, setPtyStatus] = useState({});
+  // Terminals whose agent finished or needs input since the user last looked.
+  const [attention, setAttention] = useState({});
+  const [toasts, setToasts] = useState([]);
+  const handleNoteRef = useRef(() => {});
+  const openPtyRef = useRef(() => {});
 
   // Workspaces State
   const [workspaces, setWorkspaces] = useState([]);
@@ -1235,6 +1265,10 @@ function App() {
         },
         body: JSON.stringify({ method, params })
       });
+      if (response.status === 401) {
+        reportUnauthorized();
+        throw new Error('Not logged in');
+      }
       if (!response.ok) {
         throw new Error(`HTTP Error ${response.status}`);
       }
@@ -1378,10 +1412,15 @@ function App() {
         if (msg.type === 'sessions') {
           setSessions(msg.sessions || []);
           setIsConnected(true);
+        } else if (msg.type === 'notify') {
+          handleNoteRef.current(msg);
+        } else if (msg.type === 'error' && msg.code === 'unauthorized') {
+          reportUnauthorized();
         }
       };
-      s.onclose = () => {
+      s.onclose = (event) => {
         if (socket !== s) return;
+        if (event.code === 4401) delay = 5000;
         socket = null;
         clearTimeout(staleTimer);
         setIsConnected(false);
@@ -1536,6 +1575,85 @@ function App() {
       alert("Failed to close PTY: " + err.message);
     }
   };
+
+  // --- Agent notifications ---
+  const dismissToast = (id) => setToasts((prev) => prev.filter((t) => t.id !== id));
+
+  handleNoteRef.current = async (note) => {
+    setAttention((prev) => ({ ...prev, [note.pty_id]: note.kind }));
+    if (document.visibilityState === 'visible') {
+      setToasts((prev) => [...prev.filter((t) => t.pty_id !== note.pty_id), note].slice(-4));
+      setTimeout(() => dismissToast(note.id), 10000);
+      if (navigator.vibrate) navigator.vibrate(note.kind === 'needs_input' ? [80, 60, 80] : 60);
+    } else if (!(await hasPushSubscription())) {
+      // No push on this device: the page itself (still running in the
+      // background, as desktop browsers allow) raises the notification.
+      showLocalNotification(note);
+    }
+  };
+
+  openPtyRef.current = (ptyId) => {
+    if (!ptyId) return;
+    attachPtyToWorkspace(ptyId);
+    setSidebarMobileOpen(false);
+  };
+
+  // A notification was clicked (the service worker forwards it), or the app was
+  // opened from one with `?pty=<id>`.
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (event.data?.type === 'open-pty') openPtyRef.current(event.data.ptyId);
+    };
+    navigator.serviceWorker?.addEventListener('message', onMessage);
+    return () => navigator.serviceWorker?.removeEventListener('message', onMessage);
+  }, []);
+  const pendingPty = useRef(new URLSearchParams(location.search).get('pty'));
+  useEffect(() => {
+    const ptyId = pendingPty.current;
+    if (!ptyId || !activeWorkspacePath || !sessions.some((s) => s.pty_id === ptyId)) return;
+    pendingPty.current = null;
+    history.replaceState(null, '', location.pathname);
+    // Let the workspace's saved layout load first, then add the terminal to it.
+    setTimeout(() => openPtyRef.current(ptyId), 50);
+  }, [sessions, activeWorkspacePath]);
+
+  // Terminals the user is looking at no longer need attention.
+  const visiblePtyIds = rootNode
+    ? (isMobile
+      ? (() => {
+        const leaves = getAllLeaves(rootNode);
+        const leaf = leaves.find((l) => l.id === activeMobileNodeId) || leaves[0];
+        const tab = leaf && leaf.tabs[leaf.activeTabIndex];
+        return tab && tab.type === 'terminal' ? [tab.data.ptyId] : [];
+      })()
+      : getAllLeaves(rootNode).map((l) => l.tabs[l.activeTabIndex]).filter((t) => t && t.type === 'terminal').map((t) => t.data.ptyId))
+    : [];
+  const visibleKey = visiblePtyIds.join(',');
+  useEffect(() => {
+    const clear = () => {
+      if (document.visibilityState !== 'visible') return;
+      setAttention((prev) => {
+        const seen = visibleKey.split(',').filter((id) => id && prev[id]);
+        if (seen.length === 0) return prev;
+        const next = { ...prev };
+        seen.forEach((id) => delete next[id]);
+        return next;
+      });
+    };
+    clear();
+    document.addEventListener('visibilitychange', clear);
+    return () => document.removeEventListener('visibilitychange', clear);
+  }, [visibleKey, attention]);
+  useEffect(() => {
+    // Forget sessions that are gone, and keep the app icon badge in step.
+    const live = new Set(sessions.map((s) => s.pty_id));
+    const ids = Object.keys(attention);
+    if (isConnected && ids.some((id) => !live.has(id))) {
+      setAttention((prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => live.has(id))));
+      return;
+    }
+    setAppBadge(ids.length);
+  }, [attention, sessions, isConnected]);
 
   // Real-time terminal state updater
   const onPtyEvent = (ptyId, runningAgent, lastEvent) => {
@@ -1843,7 +1961,8 @@ function App() {
     setActivePanelId,
     activeWorkspacePath,
     activeWorkspaceName,
-    isMobile
+    isMobile,
+    attention
   };
 
   // Mobile Workspace render elements — flatten ALL tabs across ALL leaves so every tab is visible
@@ -1932,6 +2051,16 @@ function App() {
               <span className="status-indicator"></span>
               <span className="status-text">{isConnected ? 'Connected' : 'Disconnected'}</span>
             </div>
+
+            {onOpenSettings && (
+              <button type="button" className="header-icon-btn" onClick={onOpenSettings} title="Security & notifications" aria-label="Security and notifications">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                </svg>
+                {Object.keys(attention).length > 0 && <span className="header-icon-dot" />}
+              </button>
+            )}
 
             {/* Topbar Spawn Terminal fallback */}
             {isConnected && (
@@ -2069,6 +2198,7 @@ function App() {
                             <div className="session-cwd" title={s.cwd}>{s.cwd}</div>
                             <div className="session-details" style={{ margin: '6px 0', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                               {s.exited && <span className="badge badge-muted">Exited</span>}
+                              {attention[s.pty_id] && <span className={`badge attention-badge attention-${attention[s.pty_id]}`}>{ATTENTION_LABEL[attention[s.pty_id]]}</span>}
                               {runningAgent && <span className="badge badge-primary">{runningAgent}</span>}
                               {lastEvent && <span className="badge badge-muted">{lastEvent}</span>}
                               <span className="badge badge-muted">{viewers === 0 ? 'Detached' : `${viewers} viewing`}</span>
@@ -2134,6 +2264,9 @@ function App() {
                           }}
                         >
                           <span className="mobile-tab-icon" aria-hidden="true">{getTabIcon(tab.type)}</span>
+                          {activePtyId && attention[activePtyId] && (
+                            <span className={`attention-dot attention-${attention[activePtyId]}`} title={ATTENTION_LABEL[attention[activePtyId]]} />
+                          )}
                           <span className="mobile-tab-title">{tab.title}</span>
                           {runningAgent && <span className="badge badge-primary mobile-tab-badge">{runningAgent}</span>}
                           {lastEvent && <span className="badge mobile-tab-badge mobile-tab-badge-muted">{lastEvent}</span>}
@@ -2276,6 +2409,14 @@ function App() {
             )}
           </div>
         </main>
+        <Toasts
+          toasts={toasts}
+          onDismiss={dismissToast}
+          onOpen={(t) => {
+            dismissToast(t.id);
+            openPtyRef.current(t.pty_id);
+          }}
+        />
       </div>
     </WorkspaceContext.Provider>
   );

@@ -178,10 +178,12 @@ Ghost-mux provides first-class support and integration for LLM and coding CLI ag
 | [tools/windows/dev-run-server.ps1](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/dev-run-server.ps1) | PowerShell debug dev server runner on Windows |
 | [tools/windows/dev-run.cmd](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/dev-run.cmd) | CMD shim for developer run command |
 | [tools/windows/dev-run-server.cmd](file:///Users/saranyadamo/Downloads/ghost-mux/tools/windows/dev-run-server.cmd) | CMD shim for developer server run command |
-| [web/index.html](file:///Users/saranyadamo/Downloads/ghost-mux/web/index.html) | HTML entrypoint template for the mobile-responsive Web Dashboard |
-| [web/src/App.jsx](file:///Users/saranyadamo/ghost-mux/web/src/App.jsx) | React source for the Web Dashboard, subscribing to `/events` for live session updates and mounting terminal sessions |
-| [web/src/terminalSession.js](file:///Users/saranyadamo/ghost-mux/web/src/terminalSession.js) | Web terminal WebSocket client ([createTerminalSession](file:///Users/saranyadamo/ghost-mux/web/src/terminalSession.js#L161)) with byte-offset reconnect/replay and touch-scroll handling |
-| [web/src/index.css](file:///Users/saranyadamo/ghost-mux/web/src/index.css) | Source styles for the Web Dashboard (flex viewport sizing, touch-scroll, and xterm clipping) |
+| [web/index.html](file:///Users/saranyadamo/Downloads/ghost-mux/web/index.html) | HTML entrypoint template for the mobile-responsive Web Dashboard (PWA manifest, app title, and icons) |
+| [web/src/main.jsx](file:///Users/saranyadamo/ghost-mux/web/src/main.jsx) | React entrypoint mounting [AuthGate](file:///Users/saranyadamo/ghost-mux/web/src/AuthGate.jsx) |
+| [web/src/App.jsx](file:///Users/saranyadamo/ghost-mux/web/src/App.jsx) | React source for the Web Dashboard, subscribing to `/events` for live session updates and agent `notify` events, displaying attention indicators/toasts, and mounting terminal sessions |
+| [web/src/terminalSession.js](file:///Users/saranyadamo/ghost-mux/web/src/terminalSession.js) | Web terminal WebSocket client ([createTerminalSession](file:///Users/saranyadamo/ghost-mux/web/src/terminalSession.js#L168)) with byte-offset reconnect/replay, touch-scroll handling, `4401` unauthorized handling, and `reconnectAllSessions` |
+| [web/src/index.css](file:///Users/saranyadamo/ghost-mux/web/src/index.css) | Source styles for the Web Dashboard (flex viewport sizing, touch-scroll, xterm clipping, auth gate/dialogs, attention dots/badges, and toasts) |
+| [web/public/manifest.webmanifest](file:///Users/saranyadamo/ghost-mux/web/public/manifest.webmanifest) | PWA web app manifest (standalone display, theme colors, and app icons) |
 | [web/dist/app.js](file:///Users/saranyadamo/ghost-mux/web/dist/app.js) | Bundled JavaScript for the Web Dashboard |
 | [web/dist/style.css](file:///Users/saranyadamo/ghost-mux/web/dist/style.css) | Bundled CSS for the Web Dashboard |
 | [AGENTS.md](file:///Users/saranyadamo/Downloads/ghost-mux/AGENTS.md) | Core repository documentation index (this file) |
