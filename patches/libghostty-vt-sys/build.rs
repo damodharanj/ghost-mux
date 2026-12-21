@@ -78,6 +78,16 @@ fn main() {
         let deploy_target = env::var("MACOSX_DEPLOYMENT_TARGET")
             .unwrap_or_else(|_| "11.0".to_string());
         build.env("MACOSX_DEPLOYMENT_TARGET", deploy_target);
+
+        #[cfg(target_os = "macos")]
+        if let Some(shim_dir) = macos_sdk_overlay(&out_dir) {
+            let mut path = std::ffi::OsString::from(shim_dir);
+            if let Some(existing) = env::var_os("PATH") {
+                path.push(":");
+                path.push(existing);
+            }
+            build.env("PATH", path);
+        }
     }
 
     // Always pass -Dtarget so Zig explicitly links against the correct target ABI and SDK.
@@ -149,6 +159,101 @@ fn main() {
         println!("cargo:rustc-link-lib=dl");
     }
     println!("cargo:include={}", include_dir.display());
+}
+
+/// Work around recent macOS SDKs that the pinned Zig can't use as they are:
+/// - their library stubs list only `arm64e-macos`, but Zig looks for `arm64-macos`;
+/// - their `math.h` expects a newer clang to define `INFINITY` and `NAN`.
+///
+/// Builds a symlink copy of the SDK with those files patched, plus an `xcrun`
+/// shim that reports it. Returns the shim's directory, to be put on Zig's PATH,
+/// or `None` if the SDK needs no patching.
+#[cfg(target_os = "macos")]
+fn macos_sdk_overlay(out_dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .env_remove("SDKROOT")
+        .env_remove("DEVELOPER_DIR")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sdk = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    let lib_system = std::fs::read_to_string(sdk.join("usr/lib/libSystem.tbd")).ok()?;
+    // Only the first entry describes libSystem itself; some of the sub-libraries
+    // listed after it do still have `arm64-macos`.
+    let header = lib_system.split("install-name:").next().unwrap_or_default();
+    if header.contains("arm64-macos") {
+        return None;
+    }
+
+    let root = out_dir.join("macos-sdk-overlay");
+    match build_sdk_overlay(&sdk, &root) {
+        Ok(shim_dir) => Some(shim_dir),
+        Err(e) => {
+            println!("cargo:warning=failed to patch the macOS SDK for Zig: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_sdk_overlay(sdk: &Path, root: &Path) -> std::io::Result<PathBuf> {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    /// Symlink every entry of `from` into `to`, except those named in `skip`.
+    fn link_entries(from: &Path, to: &Path, skip: &[&str]) -> std::io::Result<()> {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !skip.iter().any(|s| name == *s) {
+                symlink(entry.path(), to.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    if root.exists() {
+        fs::remove_dir_all(root)?;
+    }
+    let overlay = root.join("MacOSX.sdk");
+    link_entries(sdk, &overlay, &["usr"])?;
+    link_entries(&sdk.join("usr"), &overlay.join("usr"), &["lib", "include"])?;
+    link_entries(
+        &sdk.join("usr/include"),
+        &overlay.join("usr/include"),
+        &["math.h"],
+    )?;
+
+    let mut math = fs::read_to_string(sdk.join("usr/include/math.h"))?;
+    math.push_str(
+        "\n#ifndef INFINITY\n#define INFINITY HUGE_VALF\n#endif\n\
+         #ifndef NAN\n#define NAN __builtin_nanf(\"0x7fc00000\")\n#endif\n",
+    );
+    fs::write(overlay.join("usr/include/math.h"), math)?;
+
+    let lib_dir = overlay.join("usr/lib");
+    fs::create_dir_all(&lib_dir)?;
+    for entry in fs::read_dir(sdk.join("usr/lib"))? {
+        let source = entry?.path();
+        let dest = lib_dir.join(source.file_name().unwrap());
+        if source.extension().is_some_and(|ext| ext == "tbd") {
+            let stub = fs::read_to_string(&source)?;
+            fs::write(dest, stub.replace("arm64e-macos", "arm64-macos, arm64e-macos"))?;
+        } else {
+            symlink(&source, dest)?;
+        }
+    }
+
+    let shim_dir = root.join("bin");
+    fs::create_dir_all(&shim_dir)?;
+    let shim = shim_dir.join("xcrun");
+    fs::write(&shim, format!("#!/bin/sh\necho '{}'\n", overlay.display()))?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+    Ok(shim_dir)
 }
 
 /// Clone ghostty at the pinned commit into OUT_DIR/ghostty-src.
