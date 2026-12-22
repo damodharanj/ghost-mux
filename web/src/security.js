@@ -253,10 +253,12 @@ export async function showLocalNotification(note) {
   const registration = await registerServiceWorker();
   const options = {
     body: note.body,
-    tag: `ghost-mux-${note.pty_id}`,
+    tag: `ghost-mux-${note.pty_id || note.chat_id}`,
     renotify: true,
     icon: '/icon-192.png',
-    data: { url: `/?pty=${note.pty_id}`, ptyId: note.pty_id },
+    data: note.chat_id
+      ? { url: `/?chat=${note.chat_id}`, chatId: note.chat_id }
+      : { url: `/?pty=${note.pty_id}`, ptyId: note.pty_id },
   };
   if (registration) registration.showNotification(note.title, options);
   else new Notification(note.title, options);

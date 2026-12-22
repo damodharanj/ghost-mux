@@ -17,6 +17,7 @@ use portable_pty::CommandBuilder;
 #[path = "../../src/agent_hooks.rs"]
 mod agent_hooks;
 mod auth;
+mod chat;
 mod crypto;
 mod push;
 #[path = "../../src/shell_process.rs"]
@@ -25,6 +26,7 @@ mod sessions;
 mod ws;
 
 use auth::{Auth, AuthOptions, RequestInfo};
+use chat::{Agent, ChatSession};
 use sessions::{Attention, EventBus, PtySession, SpawnOptions, CLOSE_UNAUTHORIZED, HEARTBEAT};
 
 
@@ -37,7 +39,9 @@ const DEFAULT_ROWS: usize = 24;
 /// Tool-use events mean the agent is working again (e.g. after an approval).
 fn normalize_event(raw: &str) -> Option<&'static str> {
     match raw.to_lowercase().as_str() {
-        "start" | "started" | "sessionstart" | "session_start" | "task_started" | "userpromptsubmit"
+        // The agent opened: present, but not working on anything yet.
+        "sessionstart" | "session_start" => Some("Ready"),
+        "start" | "started" | "task_started" | "userpromptsubmit"
         | "pretooluse" | "posttooluse" | "posttoolusefailure" => Some("Start"),
         "stop" | "completed" | "sessionend" | "session_end" | "agent-turn-complete" | "task_complete" => Some("Stop"),
         "permissionrequest" | "waiting-for-input" | "exec_approval_request" | "apply_patch_approval_request" | "request_user_input" => Some("PermissionRequest"),
@@ -263,6 +267,13 @@ impl WorkspacesConfig {
 // Global server context holding active states
 struct ServerState {
     ptys: Mutex<HashMap<String, Arc<PtySession>>>,
+    /// Agent chats, keyed like PTYs but with a `c` before the number.
+    chats: Mutex<HashMap<String, Arc<ChatSession>>>,
+    /// Test hook: replaces an agent's command line (`<agent>` for the chat
+    /// protocol, `<agent>:terminal` for its own UI).
+    agent_commands: Mutex<HashMap<String, Vec<String>>>,
+    /// Test hook: where agents keep their session files.
+    chat_sessions_root: Mutex<Option<PathBuf>>,
     lsps: Mutex<HashMap<String, LspSession>>,
     next_pty_id: AtomicU64,
     next_lsp_id: std::sync::atomic::AtomicUsize,
@@ -277,8 +288,61 @@ struct ServerState {
     instance: String,
     bus: Arc<EventBus>,
     auth: Arc<Auth>,
+    notifier: Arc<Notifier>,
+}
+
+/// Delivers agent alerts to open web tabs (over `/events`) and to subscribed
+/// devices (over Web Push).
+struct Notifier {
+    bus: Arc<EventBus>,
+    auth: Arc<Auth>,
     /// Contact sent to push services in the VAPID token.
     vapid_subject: String,
+}
+
+impl Notifier {
+    /// `target` is `("pty_id", id)` or `("chat_id", id)`; the web app opens it.
+    fn deliver(&self, target: (&str, &str), kind: Attention, title: String, body: String) {
+        let (key, id) = target;
+        let query = if key == "chat_id" { "chat" } else { "pty" };
+        let mut note = serde_json::json!({
+            "type": "notify",
+            "kind": kind.as_str(),
+            "title": title,
+            "body": body,
+            "ts": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+        });
+        note[key] = Value::String(id.to_string());
+        let note = self.bus.push_note(note);
+
+        let subs = self.auth.push_subscriptions();
+        if subs.is_empty() {
+            return;
+        }
+        let Some(vapid) = self.auth.vapid(self.vapid_subject.clone()) else { return };
+        let mut payload = serde_json::json!({
+            "title": note["title"],
+            "body": note["body"],
+            "kind": note["kind"],
+            "tag": format!("ghost-mux-{id}"),
+            "url": format!("/?{query}={id}"),
+            "ts": note["ts"],
+        });
+        payload[key] = Value::String(id.to_string());
+        let payload = payload.to_string();
+        let auth = self.auth.clone();
+        thread::spawn(move || {
+            for sub in subs {
+                match push::send(&vapid, &sub, payload.as_bytes(), "high") {
+                    Ok(()) => {}
+                    Err(push::SendError::Gone) => {
+                        auth.remove_subscription(&sub.endpoint);
+                    }
+                    Err(push::SendError::Other(e)) => eprintln!("push to {}: {}", sub.label, e),
+                }
+            }
+        });
+    }
 }
 
 /// Five base-36 characters that differ between server runs.
@@ -300,8 +364,13 @@ fn instance_tag() -> String {
 
 impl ServerState {
     fn new(port: u16, hook_host: String, auth: Arc<Auth>, vapid_subject: String) -> Self {
+        let bus = Arc::new(EventBus::new());
+        let notifier = Arc::new(Notifier { bus: bus.clone(), auth: auth.clone(), vapid_subject });
         Self {
             ptys: Mutex::new(HashMap::new()),
+            chats: Mutex::new(HashMap::new()),
+            agent_commands: Mutex::new(HashMap::new()),
+            chat_sessions_root: Mutex::new(None),
             lsps: Mutex::new(HashMap::new()),
             next_pty_id: AtomicU64::new(1),
             next_lsp_id: std::sync::atomic::AtomicUsize::new(1),
@@ -310,9 +379,9 @@ impl ServerState {
             hook_host,
             workspaces: Mutex::new(WorkspacesConfig::load()),
             instance: instance_tag(),
-            bus: Arc::new(EventBus::new()),
+            bus,
             auth,
-            vapid_subject,
+            notifier,
         }
     }
 
@@ -334,44 +403,20 @@ impl ServerState {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| session.cwd.clone());
-        let short_id = session.id.rsplit('-').next().unwrap_or(&session.id).to_string();
-        let body = format!("Terminal {short_id} · {folder}");
-        let note = self.bus.push_note(serde_json::json!({
-            "type": "notify",
-            "kind": kind.as_str(),
-            "pty_id": session.id,
-            "title": title,
-            "body": body,
-            "ts": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
-        }));
-
-        let subs = self.auth.push_subscriptions();
-        if subs.is_empty() {
+        // A chat continued in this terminal: the alert belongs to the chat.
+        if let Some(chat) = self.chat_for_pty(&session.id) {
+            let label = chat.agent.label();
+            let title = match kind {
+                Attention::Finished => format!("{label} finished"),
+                Attention::NeedsInput => format!("{label} needs your input"),
+            };
+            let body = format!("In the terminal · {folder}");
+            self.notifier.deliver(("chat_id", &chat.id), kind, title, body);
             return;
         }
-        let Some(vapid) = self.auth.vapid(self.vapid_subject.clone()) else { return };
-        let payload = serde_json::json!({
-            "title": note["title"],
-            "body": note["body"],
-            "kind": note["kind"],
-            "pty_id": note["pty_id"],
-            "tag": format!("ghost-mux-{}", session.id),
-            "url": format!("/?pty={}", session.id),
-            "ts": note["ts"],
-        })
-        .to_string();
-        let auth = self.auth.clone();
-        thread::spawn(move || {
-            for sub in subs {
-                match push::send(&vapid, &sub, payload.as_bytes(), "high") {
-                    Ok(()) => {}
-                    Err(push::SendError::Gone) => {
-                        auth.remove_subscription(&sub.endpoint);
-                    }
-                    Err(push::SendError::Other(e)) => eprintln!("push to {}: {}", sub.label, e),
-                }
-            }
-        });
+        let short_id = session.id.rsplit('-').next().unwrap_or(&session.id).to_string();
+        let body = format!("Terminal {short_id} · {folder}");
+        self.notifier.deliver(("pty_id", &session.id), kind, title, body);
     }
 
     fn session(&self, pty_id: &str) -> Option<Arc<PtySession>> {
@@ -385,6 +430,179 @@ impl ServerState {
         sessions.iter().map(|s| s.info()).collect()
     }
 
+    fn spawn_pty(&self, command_args: Option<Vec<String>>, cwd_str: Option<&str>, cols: usize, rows: usize) -> Result<String, String> {
+        let seq = self.next_pty_id.fetch_add(1, Ordering::SeqCst);
+        let id = format!("{}-{}", self.instance, seq);
+        let hook_token = crypto::random_token::<16>();
+        // notify.sh posts to "$GHOST_MUX_HOOK_URL/<event>".
+        let hook_url = format!("http://{}:{}/hook/{}/{}", self.hook_host, self.port, id, hook_token);
+
+        let mut cmd = match command_args {
+            Some(ref args) if !args.is_empty() => {
+                let mut cb = CommandBuilder::new(&args[0]);
+                cb.args(&args[1..]);
+                cb
+            }
+            _ => CommandBuilder::new_default_prog(),
+        };
+
+        if let Some(dir) = cwd_str {
+            let path = Path::new(dir);
+            if path.exists() {
+                cmd.cwd(path);
+            }
+        }
+
+        // Setup Environment variables for Agent hook detection
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("COLUMNS", cols.to_string());
+        cmd.env("LINES", rows.to_string());
+        cmd.env("GHOST_MUX_HOOK_URL", &hook_url);
+        cmd.env("GHOST_MUX_TERMINAL_ID", &id);
+        cmd.env("SUPERSET_HOST_AGENT_HOOK_URL", &hook_url);
+        cmd.env("SUPERSET_TERMINAL_ID", &id);
+        cmd.env("SUPERSET_WORKSPACE_ID", "1");
+        cmd.env("SUPERSET_TAB_ID", &id);
+        cmd.env("SUPERSET_PANE_ID", &id);
+        cmd.env_remove("CLAUDECODE");
+        if let Ok(home) = std::env::var("HOME") {
+            cmd.env("SUPERSET_HOME_DIR", &format!("{}/.ghost-mux", home));
+        } else if let Ok(home) = std::env::var("USERPROFILE") {
+            cmd.env("SUPERSET_HOME_DIR", &format!("{}/.ghost-mux", home));
+        }
+
+        let session = PtySession::spawn(
+            SpawnOptions {
+                id: id.clone(),
+                seq,
+                cmd,
+                cols: cols.min(u16::MAX as usize) as u16,
+                rows: rows.min(u16::MAX as usize) as u16,
+                cwd: cwd_str.unwrap_or(".").to_string(),
+                hook_token,
+            },
+            self.bus.clone(),
+        )?;
+        self.ptys.lock().unwrap().insert(id.clone(), session);
+        self.bus.bump();
+        Ok(id)
+    }
+
+    /// Ends a terminal: politely first (`polite` keys, then a wait), then by hanging up.
+    fn close_pty(&self, pty_id: &str, polite: &[&[u8]]) {
+        let Some(pty) = self.session(pty_id) else { return };
+        if !pty.is_exited() {
+            for keys in polite {
+                let _ = pty.write_input(keys.to_vec());
+                if pty.wait_exited(Duration::from_millis(400)) {
+                    break;
+                }
+            }
+            pty.wait_exited(Duration::from_millis(1500));
+        }
+        self.ptys.lock().unwrap().remove(pty_id);
+        pty.terminate();
+        pty.wait_exited(Duration::from_secs(3));
+        self.bus.bump();
+    }
+
+    /// The chat whose conversation runs in terminal `pty_id`, if any.
+    fn chat_for_pty(&self, pty_id: &str) -> Option<Arc<ChatSession>> {
+        self.chats.lock().unwrap().values().find(|c| c.terminal_pty().as_deref() == Some(pty_id)).cloned()
+    }
+
+    /// `chat.switch`: hands the conversation to the agent's own UI in a
+    /// terminal, or back to the chat.
+    fn switch_chat(&self, params: &Value) -> Result<Value, String> {
+        let chat = self.chat(chat_id(params)?)?;
+        let force = params.get("force").and_then(|f| f.as_bool()).unwrap_or(false);
+        match params.get("to").and_then(|t| t.as_str()).ok_or("Missing to")? {
+            "terminal" => {
+                let mut argv = chat.hand_to_terminal(force)?;
+                if let Some(fake) = self.agent_commands.lock().unwrap().get(&*format!("{}:terminal", chat.agent.id())) {
+                    let rest: Vec<String> = argv.drain(1..).collect();
+                    argv = fake.clone();
+                    argv.extend(rest);
+                }
+                let cols = params.get("cols").and_then(|c| c.as_u64()).map(|c| c as usize).unwrap_or(DEFAULT_COLS);
+                let rows = params.get("rows").and_then(|r| r.as_u64()).map(|r| r as usize).unwrap_or(DEFAULT_ROWS);
+                match self.spawn_pty(Some(argv), Some(&chat.cwd), cols, rows) {
+                    Ok(pty_id) => {
+                        chat.attach_terminal(&pty_id);
+                        Ok(serde_json::json!({ "view": "terminal", "pty_id": pty_id }))
+                    }
+                    Err(e) => {
+                        chat.terminal_failed(&e);
+                        Err(e)
+                    }
+                }
+            }
+            "chat" => {
+                if let Some(pty_id) = chat.terminal_pty() {
+                    if let Some(pty) = self.session(&pty_id) {
+                        if pty.agent_busy() && !pty.is_exited() && !force {
+                            return Err(format!("busy: {} is working in the terminal", chat.agent.label()));
+                        }
+                    }
+                    // Ctrl-C twice leaves Claude, Antigravity and Pi alike.
+                    self.close_pty(&pty_id, &[b"\x03", b"\x03", b"\x04"]);
+                }
+                chat.return_from_terminal()?;
+                Ok(serde_json::json!({ "view": "chat" }))
+            }
+            other => Err(format!("Can't switch to {other:?}: use terminal or chat")),
+        }
+    }
+
+    fn chat(&self, chat_id: &str) -> Result<Arc<ChatSession>, String> {
+        self.chats.lock().unwrap().get(chat_id).cloned().ok_or_else(|| "Chat not found".to_string())
+    }
+
+    /// Every chat, oldest first.
+    fn chat_list(&self) -> Vec<Value> {
+        let mut chats: Vec<Arc<ChatSession>> = self.chats.lock().unwrap().values().cloned().collect();
+        chats.sort_by_key(|c| c.seq);
+        chats.iter().map(|c| c.summary()).collect()
+    }
+
+    fn start_chat(&self, params: &Value) -> Result<Value, String> {
+        let name = params.get("agent").and_then(|a| a.as_str()).ok_or("Missing agent")?;
+        let agent = Agent::parse(name).ok_or_else(|| format!("Unknown agent {name:?}: use claude, agy or pi"))?;
+        let cwd = match params.get("cwd").and_then(|c| c.as_str()).filter(|c| !c.trim().is_empty()) {
+            Some(cwd) => expand_user_path(cwd)?,
+            None => {
+                let active = self.workspaces.lock().unwrap().active_path.clone();
+                if active.is_empty() { home_dir().ok_or("Missing cwd")? } else { PathBuf::from(active) }
+            }
+        };
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(|v| v.to_string());
+        let seq = self.next_pty_id.fetch_add(1, Ordering::SeqCst);
+        let id = format!("{}-c{}", self.instance, seq);
+        let notifier = self.notifier.clone();
+        let alerts: chat::AlertSink = Arc::new(move |session: &ChatSession, alert: chat::ChatAlert| {
+            notifier.deliver(("chat_id", &session.id), alert.kind, alert.title, alert.body);
+        });
+        let session = ChatSession::start(
+            chat::StartOptions {
+                id: id.clone(),
+                seq,
+                agent,
+                cwd: cwd.to_string_lossy().to_string(),
+                mode: text("mode"),
+                resume: text("resume"),
+                command: self.agent_commands.lock().unwrap().get(agent.id()).cloned(),
+                sessions_root: self.chat_sessions_root.lock().unwrap().clone(),
+            },
+            self.bus.clone(),
+            alerts,
+        )?;
+        let summary = session.summary();
+        self.chats.lock().unwrap().insert(id.clone(), session);
+        self.bus.bump();
+        Ok(serde_json::json!({ "chat_id": id, "chat": summary }))
+    }
+
     fn execute_method(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             // --- Workspace Methods ---
@@ -394,14 +612,19 @@ impl ServerState {
             }
             "workspaces.add" => {
                 let path_str = params.get("path").and_then(|p| p.as_str()).ok_or("Missing path")?;
-                let p = Path::new(path_str);
-                let canonical_path = if p.is_relative() {
-                    std::env::current_dir().map_err(|e| e.to_string())?.join(p)
-                } else {
-                    p.to_path_buf()
-                };
-                // Try canonicalizing if it exists
-                let canonical_path = canonical_path.canonicalize().unwrap_or(canonical_path);
+                let create = params.get("create").and_then(|c| c.as_bool()).unwrap_or(false);
+                let requested = expand_user_path(path_str)?;
+                if create {
+                    fs::create_dir_all(&requested)
+                        .map_err(|e| format!("Couldn't create {}: {e}", requested.display()))?;
+                }
+                if !requested.exists() {
+                    return Err(format!("No such folder: {}", requested.display()));
+                }
+                if !requested.is_dir() {
+                    return Err(format!("Not a folder: {}", requested.display()));
+                }
+                let canonical_path = requested.canonicalize().map_err(|e| e.to_string())?;
                 let path_string = canonical_path.to_string_lossy().to_string();
                 let name = canonical_path
                     .file_name()
@@ -466,6 +689,49 @@ impl ServerState {
             }
 
             // --- File System Methods ---
+            // Folders only, for picking a workspace: `path` may be omitted (home),
+            // start with `~`, or be relative to home.
+            "fs.browse" => {
+                let path_str = params.get("path").and_then(|p| p.as_str()).unwrap_or("~");
+                let show_hidden = params.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false);
+                let dir = expand_user_path(path_str)?;
+                let dir = dir
+                    .canonicalize()
+                    .map_err(|e| format!("Can't open {}: {e}", dir.display()))?;
+                if !dir.is_dir() {
+                    return Err(format!("Not a folder: {}", dir.display()));
+                }
+                let mut entries: Vec<(String, Value)> = fs::read_dir(&dir)
+                    .map_err(|e| format!("Can't open {}: {e}", dir.display()))?
+                    .flatten()
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !show_hidden && name.starts_with('.') {
+                            return None;
+                        }
+                        // Follows symlinks, so linked folders show up too.
+                        let path = entry.path();
+                        if !path.is_dir() {
+                            return None;
+                        }
+                        let is_git = path.join(".git").exists();
+                        let value = serde_json::json!({
+                            "name": name,
+                            "path": path.to_string_lossy(),
+                            "is_git": is_git,
+                        });
+                        Some((name.to_lowercase(), value))
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(serde_json::json!({
+                    "path": dir.to_string_lossy(),
+                    "parent": dir.parent().map(|p| p.to_string_lossy().to_string()),
+                    "home": home_dir().map(|h| h.to_string_lossy().to_string()),
+                    "is_git": dir.join(".git").exists(),
+                    "entries": entries.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+                }))
+            }
             "fs.list_dir" => {
                 let path_str = params.get("path").and_then(|p| p.as_str()).ok_or("Missing path")?;
                 let p = Path::new(path_str);
@@ -533,64 +799,9 @@ impl ServerState {
                 let command_args: Option<Vec<String>> = params.get("command")
                     .and_then(|c| c.as_array())
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect());
-
                 let cols = params.get("cols").and_then(|c| c.as_u64()).map(|c| c as usize).unwrap_or(DEFAULT_COLS);
                 let rows = params.get("rows").and_then(|r| r.as_u64()).map(|r| r as usize).unwrap_or(DEFAULT_ROWS);
-
-                let seq = self.next_pty_id.fetch_add(1, Ordering::SeqCst);
-                let id = format!("{}-{}", self.instance, seq);
-                let hook_token = crypto::random_token::<16>();
-                // notify.sh posts to "$GHOST_MUX_HOOK_URL/<event>".
-                let hook_url = format!("http://{}:{}/hook/{}/{}", self.hook_host, self.port, id, hook_token);
-
-                let mut cmd = match command_args {
-                    Some(ref args) if !args.is_empty() => {
-                        let mut cb = CommandBuilder::new(&args[0]);
-                        cb.args(&args[1..]);
-                        cb
-                    }
-                    _ => CommandBuilder::new_default_prog(),
-                };
-
-                if let Some(dir) = cwd_str {
-                    let path = Path::new(dir);
-                    if path.exists() {
-                        cmd.cwd(path);
-                    }
-                }
-
-                // Setup Environment variables for Agent hook detection
-                cmd.env("TERM", "xterm-256color");
-                cmd.env("COLORTERM", "truecolor");
-                cmd.env("COLUMNS", cols.to_string());
-                cmd.env("LINES", rows.to_string());
-                cmd.env("GHOST_MUX_HOOK_URL", &hook_url);
-                cmd.env("GHOST_MUX_TERMINAL_ID", &id);
-                cmd.env("SUPERSET_HOST_AGENT_HOOK_URL", &hook_url);
-                cmd.env("SUPERSET_TERMINAL_ID", &id);
-                cmd.env("SUPERSET_WORKSPACE_ID", "1");
-                cmd.env("SUPERSET_TAB_ID", &id);
-                cmd.env("SUPERSET_PANE_ID", &id);
-                if let Ok(home) = std::env::var("HOME") {
-                    cmd.env("SUPERSET_HOME_DIR", &format!("{}/.ghost-mux", home));
-                } else if let Ok(home) = std::env::var("USERPROFILE") {
-                    cmd.env("SUPERSET_HOME_DIR", &format!("{}/.ghost-mux", home));
-                }
-
-                let session = PtySession::spawn(
-                    SpawnOptions {
-                        id: id.clone(),
-                        seq,
-                        cmd,
-                        cols: cols.min(u16::MAX as usize) as u16,
-                        rows: rows.min(u16::MAX as usize) as u16,
-                        cwd: cwd_str.unwrap_or(".").to_string(),
-                        hook_token,
-                    },
-                    self.bus.clone(),
-                )?;
-                self.ptys.lock().unwrap().insert(id.clone(), session);
-                self.bus.bump();
+                let id = self.spawn_pty(command_args, cwd_str, cols, rows)?;
                 Ok(serde_json::json!({ "pty_id": id }))
             }
             "pty.write" => {
@@ -628,6 +839,45 @@ impl ServerState {
             }
             "pty.list" => {
                 Ok(serde_json::json!({ "instance": self.instance, "sessions": self.session_list() }))
+            }
+
+            // --- Agent Chat Methods ---
+            "chat.agents" => Ok(serde_json::json!({ "agents": chat::agents_info() })),
+            "chat.start" => self.start_chat(&params),
+            "chat.list" => Ok(serde_json::json!({ "instance": self.instance, "chats": self.chat_list() })),
+            "chat.send" => {
+                let text = params.get("text").and_then(|t| t.as_str()).ok_or("Missing text")?;
+                self.chat(chat_id(&params)?)?.send_prompt(text)?;
+                Ok(serde_json::json!({ "success": true }))
+            }
+            "chat.answer" => {
+                let request = params.get("request_id").and_then(|r| r.as_str()).ok_or("Missing request_id")?;
+                let option = params.get("option").and_then(|o| o.as_str()).ok_or("Missing option")?;
+                self.chat(chat_id(&params)?)?.answer(request, option)?;
+                Ok(serde_json::json!({ "success": true }))
+            }
+            "chat.interrupt" => {
+                self.chat(chat_id(&params)?)?.interrupt()?;
+                Ok(serde_json::json!({ "success": true }))
+            }
+            "chat.set_mode" => {
+                let mode = params.get("mode").and_then(|m| m.as_str()).ok_or("Missing mode")?;
+                self.chat(chat_id(&params)?)?.set_mode(mode)?;
+                Ok(serde_json::json!({ "success": true }))
+            }
+            "chat.read" => {
+                let since = params.get("since").and_then(|s| s.as_u64());
+                Ok(self.chat(chat_id(&params)?)?.read(since))
+            }
+            "chat.switch" => self.switch_chat(&params),
+            "chat.close" => {
+                let id = chat_id(&params)?;
+                let removed = self.chats.lock().unwrap().remove(id).ok_or("Chat not found")?;
+                if let Some(pty_id) = removed.terminate() {
+                    self.close_pty(&pty_id, &[]);
+                }
+                self.bus.bump();
+                Ok(serde_json::json!({ "success": true }))
             }
 
             // --- Git Methods ---
@@ -827,6 +1077,10 @@ impl ServerState {
 /// prefix is the session's `GHOST_MUX_HOOK_URL`. Without auth, the older
 /// `/hook/<pty_id>/<event>` form is accepted too. The event may also be given
 /// as `eventType` in a JSON body.
+fn chat_id(params: &Value) -> Result<&str, String> {
+    params.get("chat_id").and_then(|c| c.as_str()).ok_or_else(|| "Missing chat_id".to_string())
+}
+
 fn handle_hook(path: &str, req_body: &str, server_state: &ServerState) -> Result<(), (u16, String)> {
     let bad = |msg: &str| (400u16, msg.to_string());
     let path = path.split('?').next().unwrap_or(path);
@@ -936,7 +1190,7 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
             return;
         }
 
-        if file_path == "/ws" || file_path == "/events" {
+        if file_path == "/ws" || file_path == "/events" || file_path == "/chat" {
             let authorized = server_state.auth.authenticate(&request_info).is_some();
             let leftover = reader.buffer().to_vec();
             let Some(key) = header_value(&headers, "sec-websocket-key") else {
@@ -959,6 +1213,18 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
 
             if file_path == "/events" {
                 serve_events(conn, ws_reader, server_state);
+                return;
+            }
+
+            if file_path == "/chat" {
+                let since = query_param(&path, "since").and_then(|s| s.parse::<u64>().ok());
+                match query_param(&path, "chat_id").and_then(|id| server_state.chat(&id).ok()) {
+                    Some(session) => chat::serve_chat(conn, ws_reader, session, since),
+                    None => {
+                        let _ = conn.send_text(r#"{"type":"error","code":"not_found"}"#);
+                        conn.close(sessions::CLOSE_NOT_FOUND, "chat not found");
+                    }
+                }
                 return;
             }
 
@@ -1080,7 +1346,7 @@ fn handle_push(route: &str, req: &RequestInfo, body: &Value, state: &ServerState
         .to_string();
     match route {
         "/push/config" => {
-            let Some(vapid) = state.auth.vapid(state.vapid_subject.clone()) else {
+            let Some(vapid) = state.auth.vapid(state.notifier.vapid_subject.clone()) else {
                 return err(500, "push key unavailable");
             };
             let subscribed = !endpoint.is_empty() && state.auth.push_subscriptions().iter().any(|s| s.endpoint == endpoint);
@@ -1111,7 +1377,7 @@ fn handle_push(route: &str, req: &RequestInfo, body: &Value, state: &ServerState
             ok(serde_json::json!({ "status": "success" }))
         }
         "/push/test" => {
-            let Some(vapid) = state.auth.vapid(state.vapid_subject.clone()) else {
+            let Some(vapid) = state.auth.vapid(state.notifier.vapid_subject.clone()) else {
                 return err(500, "push key unavailable");
             };
             let Some(sub) = state.auth.push_subscriptions().into_iter().find(|s| s.endpoint == endpoint) else {
@@ -1237,6 +1503,7 @@ fn serve_events(conn: Arc<ws::WsConn>, mut reader: ws::WsReader, state: Arc<Serv
                 "type": "sessions",
                 "instance": state.instance,
                 "sessions": state.session_list(),
+                "chats": state.chat_list(),
             })
             .to_string()
         } else {
@@ -1275,6 +1542,36 @@ const USAGE: &str = "ghost-mux-server [options]
                              Gemini, Cursor, OpenCode, Pi) on start
       --help                 Show this help
 ";
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolves a path typed by a person: `~` and `~/…` mean the home folder, and a
+/// relative path is taken from home (the server's own working folder means
+/// nothing to someone on a phone).
+fn expand_user_path(input: &str) -> Result<PathBuf, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Missing path".to_string());
+    }
+    let home = || home_dir().ok_or_else(|| "The home folder is unknown".to_string());
+    if input == "~" {
+        return home();
+    }
+    if let Some(rest) = input.strip_prefix("~/") {
+        return Ok(home()?.join(rest));
+    }
+    let path = Path::new(input);
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(home()?.join(path))
+    }
+}
 
 fn default_data_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -1636,6 +1933,53 @@ mod tests {
         assert!(!workspaces_3.iter().any(|w| w.get("path").unwrap().as_str().unwrap() == ws_path_str));
 
         let _ = fs::remove_dir_all(&temp_workspace_path);
+    }
+
+    #[test]
+    fn test_adding_a_workspace_checks_the_folder() {
+        let port = spawn_test_server();
+        let root = std::env::temp_dir().join(format!("ghost_mux_pick_{}", port));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("repo/.git")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::create_dir_all(root.join("Beta")).unwrap();
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        let root = root.canonicalize().unwrap();
+        let path = |p: &Path| p.to_string_lossy().to_string();
+
+        // Browsing lists folders only, sorted, hidden ones skipped, repos marked.
+        let res = post_rpc(port, "fs.browse", serde_json::json!({ "path": path(&root) }));
+        let result = res.get("result").unwrap();
+        let names: Vec<(&str, bool)> = result["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["name"].as_str().unwrap(), e["is_git"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(names, vec![("Beta", false), ("repo", true)]);
+        assert_eq!(result["parent"].as_str(), root.parent().map(path).as_deref());
+
+        // `~` is the home folder.
+        let res = post_rpc(port, "fs.browse", serde_json::json!({ "path": "~" }));
+        let home = res["result"]["home"].as_str().unwrap().to_string();
+        assert_eq!(res["result"]["path"].as_str(), Some(path(&Path::new(&home).canonicalize().unwrap()).as_str()));
+
+        // Typos and files are refused instead of saved as broken workspaces.
+        let missing = root.join("nope");
+        let res = post_rpc(port, "workspaces.add", serde_json::json!({ "path": path(&missing) }));
+        assert_eq!(res["status"], "error", "{res}");
+        let res = post_rpc(port, "workspaces.add", serde_json::json!({ "path": path(&root.join("notes.txt")) }));
+        assert_eq!(res["status"], "error", "{res}");
+        let res = post_rpc(port, "workspaces.list", serde_json::json!({}));
+        assert!(!res.to_string().contains("nope"));
+
+        // Unless asked to create it.
+        let res = post_rpc(port, "workspaces.add", serde_json::json!({ "path": path(&missing), "create": true }));
+        assert_eq!(res["status"], "success", "{res}");
+        assert!(missing.is_dir());
+        post_rpc(port, "workspaces.remove", serde_json::json!({ "path": path(&missing) }));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
 
@@ -2068,5 +2412,423 @@ mod tests {
         assert_eq!(events.recv_type("notify")["kind"], "finished");
 
         http(port, "POST", "/api", &[bearer], &serde_json::json!({ "method": "pty.close", "params": { "pty_id": pty_id } }).to_string());
+    }
+
+
+    // --- Agent chats (fake agents speaking each protocol) ---
+
+    /// Starts a test server whose `agent` is replaced by a shell script.
+    #[cfg(unix)]
+    fn chat_server(agent: &'static str, script: &str) -> (u16, PathBuf) {
+        let (port, dir, _) = chat_server_with(agent, script);
+        (port, dir)
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn chat_server_with(agent: &'static str, script: &str) -> (u16, PathBuf, Arc<ServerState>) {
+        use std::os::unix::fs::PermissionsExt;
+        let (port, state) = spawn_test_server_with(false);
+        let dir = std::env::temp_dir().join(format!("ghost_mux_chat_{}_{}", std::process::id(), port));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("fake-{agent}.sh"));
+        fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        state.agent_commands.lock().unwrap().insert(agent.to_string(), vec![path.to_string_lossy().to_string()]);
+        // The agent's own UI: prints how it was started and where hooks go, then
+        // waits like a TUI until Ctrl-C.
+        let tui = dir.join(format!("fake-{agent}-tui.sh"));
+        write_script(&tui, "echo \"TUI $*\"\necho \"HOOK=$GHOST_MUX_HOOK_URL\"\nexec cat\n");
+        state.agent_commands.lock().unwrap().insert(format!("{agent}:terminal"), vec![tui.to_string_lossy().to_string()]);
+        let _ = fs::Permissions::from_mode(0o755);
+        (port, dir, state)
+    }
+
+    fn pty_output(port: u16, pty_id: &str, needle: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let res = post_rpc(port, "pty.read", serde_json::json!({ "pty_id": pty_id, "since": 0 }));
+            let out = res["result"]["output"].as_str().unwrap_or("").to_string();
+            if out.contains(needle) {
+                return out;
+            }
+            assert!(std::time::Instant::now() < deadline, "no {needle:?} in {out:?}");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn chat_state(port: u16, chat_id: &str) -> Value {
+        post_rpc(port, "chat.read", serde_json::json!({ "chat_id": chat_id, "since": 0 }))["result"]["state"].clone()
+    }
+
+    fn start_chat(port: u16, agent: &str, cwd: &Path) -> String {
+        let res = post_rpc(port, "chat.start", serde_json::json!({ "agent": agent, "cwd": cwd.to_string_lossy() }));
+        assert_eq!(res["status"], "success", "{res}");
+        res["result"]["chat_id"].as_str().unwrap().to_string()
+    }
+
+    /// Polls `chat.read` until `done` holds for the whole log.
+    fn chat_events_until(port: u16, chat_id: &str, done: impl Fn(&[Value]) -> bool) -> (Vec<Value>, Value) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let res = post_rpc(port, "chat.read", serde_json::json!({ "chat_id": chat_id, "since": 0 }));
+            let events = res["result"]["events"].as_array().cloned().unwrap_or_default();
+            if done(&events) {
+                return (events, res["result"]["state"].clone());
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out; events so far: {events:#?}");
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn has(events: &[Value], kind: &str) -> bool {
+        events.iter().any(|e| e["type"] == kind)
+    }
+
+    fn joined_text(events: &[Value]) -> String {
+        events.iter().filter(|e| e["type"] == "text").map(|e| e["delta"].as_str().unwrap()).collect()
+    }
+
+    fn tool_state(events: &[Value], id: &str) -> Value {
+        let mut merged = serde_json::json!({});
+        for e in events.iter().filter(|e| e["type"] == "tool" && e["id"] == id) {
+            for (k, v) in e.as_object().unwrap() {
+                merged[k] = v.clone();
+            }
+        }
+        merged
+    }
+
+    #[cfg(unix)]
+    const FAKE_CLAUDE: &str = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{}}}' ;;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init","session_id":"sess-1","model":"fake-model","permissionMode":"default"}'
+      echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}},"parent_tool_use_id":null}'
+      echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Hello"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo hi"}}]},"parent_tool_use_id":null}'
+      echo '{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo hi"},"permission_suggestions":[]}}'
+      ;;
+    *'"behavior":"allow"'*)
+      echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"hi","is_error":false}]},"parent_tool_use_id":null}'
+      echo '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","total_cost_usd":0.01,"duration_ms":5}'
+      ;;
+  esac
+done
+"#;
+
+    #[test]
+    #[cfg(unix)]
+    fn test_claude_chat_streams_asks_and_resumes() {
+        let (port, dir) = chat_server("claude", FAKE_CLAUDE);
+        let mut feed = TestWs::connect(port, "/events");
+        let chat_id = start_chat(port, "claude", &dir);
+        let mut listed = feed.recv_type("sessions");
+        while !listed["chats"].to_string().contains(&chat_id) {
+            listed = feed.recv_type("sessions");
+        }
+
+        let mut ws = TestWs::connect(port, &format!("/chat?chat_id={chat_id}"));
+        let hello = ws.recv_type("hello");
+        assert_eq!(hello["reset"], true);
+        assert_eq!(hello["state"]["agent"], "claude");
+
+        ws.send_json(serde_json::json!({ "type": "prompt", "text": "Say hello\nplease" }));
+        let mut seen: Vec<Value> = Vec::new();
+        while !has(&seen, "permission") {
+            let msg = ws.recv_json();
+            if msg["type"] == "events" {
+                seen.extend(msg["events"].as_array().unwrap().iter().cloned());
+            }
+        }
+        let ask = seen.iter().find(|e| e["type"] == "permission").unwrap().clone();
+        assert_eq!(ask["id"], "perm-1");
+        assert_eq!(ask["title"], "echo hi");
+        assert_eq!(feed.recv_type("notify")["chat_id"], chat_id.as_str());
+
+        ws.send_json(serde_json::json!({ "type": "answer", "id": "perm-1", "option": "allow" }));
+        let (events, state) = chat_events_until(port, &chat_id, |e| has(e, "turn_end"));
+        assert_eq!(events[0]["type"], "user");
+        // Streamed text is not repeated when the whole message arrives.
+        assert_eq!(joined_text(&events), "Hello");
+        let tool = tool_state(&events, "t1");
+        assert_eq!((tool["name"].as_str(), tool["status"].as_str(), tool["output"].as_str()), (Some("Bash"), Some("done"), Some("hi")));
+        assert!(events.iter().any(|e| e["type"] == "permission_done" && e["choice"] == "Allow"));
+        assert_eq!(state["status"], "idle");
+        assert_eq!(state["model"], "fake-model");
+        assert_eq!(state["agent_session"], "sess-1");
+        assert_eq!(state["title"], "Say hello");
+        let done = feed.recv_type("notify");
+        assert_eq!((done["kind"].as_str(), done["body"].as_str()), (Some("finished"), Some("Hello")), "{done}");
+
+        // Resuming from the end replays nothing; from the start, everything.
+        let next = events.len() as u64;
+        let mut resumed = TestWs::connect(port, &format!("/chat?chat_id={chat_id}&since={next}"));
+        assert_eq!(resumed.recv_type("hello")["reset"], false);
+        let mut fresh = TestWs::connect(port, &format!("/chat?chat_id={chat_id}"));
+        assert_eq!(fresh.recv_type("hello")["reset"], true);
+        assert_eq!(fresh.recv_type("events")["events"].as_array().unwrap().len(), events.len());
+
+        // Answering twice is refused; closing ends every viewer.
+        let res = post_rpc(port, "chat.answer", serde_json::json!({ "chat_id": chat_id, "request_id": "perm-1", "option": "allow" }));
+        assert_eq!(res["status"], "error");
+        post_rpc(port, "chat.close", serde_json::json!({ "chat_id": chat_id }));
+        assert_eq!(ws.close_code(), sessions::CLOSE_TERMINATED);
+        let mut gone = TestWs::connect(port, &format!("/chat?chat_id={chat_id}"));
+        assert_eq!(gone.close_code(), sessions::CLOSE_NOT_FOUND);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_antigravity_chat_over_acp() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+    *'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]},"models":{"currentModelId":"g","availableModels":[{"modelId":"g","name":"Gem"}]}}}' ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","title":"echo hi","kind":"execute","status":"pending","rawInput":{"CommandLine":"echo hi"}}}}'
+      echo '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"c1","title":"echo hi"},"options":[{"optionId":"ok","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}'
+      echo '{"jsonrpc":"2.0","id":9,"method":"fs/read_text_file","params":{}}' ;;
+    *'"optionId":"ok"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"hi"}}]}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"},"messageId":"a"}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"session_info_update","title":"Echo test"}}}'
+      echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;;
+    *'"error"'*'"id":9'*|*'"id":9'*'"error"'*) echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"refused ok"}}}}' ;;
+  esac
+done
+"#;
+        let (port, dir) = chat_server("agy", script);
+        let chat_id = start_chat(port, "antigravity", &dir);
+        // Sent before the session exists: queued until it does.
+        post_rpc(port, "chat.send", serde_json::json!({ "chat_id": chat_id, "text": "run echo" }));
+        let (events, state) = chat_events_until(port, &chat_id, |e| has(e, "permission"));
+        assert_eq!(state["status"], "waiting");
+        assert_eq!(state["mode"], "default");
+        assert_eq!(state["model"], "Gem");
+        let ask = events.iter().find(|e| e["type"] == "permission").unwrap();
+        assert_eq!(ask["id"], "acp-p1");
+        assert_eq!(ask["options"][1]["label"], "Reject");
+
+        let res = post_rpc(port, "chat.answer", serde_json::json!({ "chat_id": chat_id, "request_id": "acp-p1", "option": "ok" }));
+        assert_eq!(res["status"], "success", "{res}");
+        let (events, state) = chat_events_until(port, &chat_id, |e| has(e, "turn_end") && has(e, "thinking"));
+        assert_eq!(joined_text(&events), "Done");
+        let tool = tool_state(&events, "c1");
+        assert_eq!((tool["status"].as_str(), tool["output"].as_str(), tool["title"].as_str()), (Some("done"), Some("hi"), Some("echo hi")));
+        assert_eq!(state["status"], "idle");
+        assert_eq!(state["title"], "Echo test");
+
+        let res = post_rpc(port, "chat.set_mode", serde_json::json!({ "chat_id": chat_id, "mode": "auto" }));
+        assert_eq!(res["status"], "success", "{res}");
+        let res = post_rpc(port, "chat.set_mode", serde_json::json!({ "chat_id": chat_id, "mode": "yolo" }));
+        assert_eq!(res["status"], "error");
+        post_rpc(port, "chat.close", serde_json::json!({ "chat_id": chat_id }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_pi_chat_over_rpc_mode() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"get_state"'*) echo '{"id":"state","type":"response","command":"get_state","success":true,"data":{"model":{"name":"Fake Pi"},"sessionId":"pi-1"}}' ;;
+    *'"type":"prompt"'*)
+      echo '{"type":"agent_start"}'
+      echo '{"type":"message_start","message":{"role":"assistant"}}'
+      echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Yo"}}'
+      echo '{"type":"extension_ui_request","id":"d1","method":"confirm","title":"Proceed?","message":"Really?"}' ;;
+    *'"confirmed":true'*)
+      echo '{"type":"tool_execution_start","toolCallId":"x1","toolName":"bash","args":{"command":"ls"}}'
+      echo '{"type":"tool_execution_end","toolCallId":"x1","toolName":"bash","result":{"content":[{"type":"text","text":"file"}]},"isError":true}'
+      echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"402: no credits"}}'
+      echo '{"type":"agent_settled"}' ;;
+  esac
+done
+"#;
+        let (port, dir) = chat_server("pi", script);
+        let chat_id = start_chat(port, "pi", &dir);
+        post_rpc(port, "chat.send", serde_json::json!({ "chat_id": chat_id, "text": "go" }));
+        let (_, state) = chat_events_until(port, &chat_id, |e| has(e, "permission"));
+        assert_eq!(state["model"], "Fake Pi");
+        assert_eq!(state["status"], "waiting");
+        post_rpc(port, "chat.answer", serde_json::json!({ "chat_id": chat_id, "request_id": "pi-d1", "option": "yes" }));
+        let (events, state) = chat_events_until(port, &chat_id, |e| has(e, "turn_end"));
+        assert_eq!(joined_text(&events), "Yo");
+        assert_eq!(tool_state(&events, "x1")["status"], "error");
+        assert!(events.iter().any(|e| e["type"] == "error" && e["message"] == "402: no credits"));
+        assert_eq!(state["status"], "idle");
+        post_rpc(port, "chat.close", serde_json::json!({ "chat_id": chat_id }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_chat_reports_an_agent_that_dies() {
+        let (port, dir) = chat_server("claude", "echo 'Not logged in. Run claude login.' >&2\nexit 3\n");
+        let chat_id = start_chat(port, "claude", &dir);
+        let (events, state) = chat_events_until(port, &chat_id, |e| has(e, "exit"));
+        let exit = events.iter().find(|e| e["type"] == "exit").unwrap();
+        assert_eq!(exit["code"], 3);
+        assert!(exit["message"].as_str().unwrap().contains("Not logged in"), "{exit}");
+        assert_eq!(state["status"], "exited");
+        let res = post_rpc(port, "chat.send", serde_json::json!({ "chat_id": chat_id, "text": "hi" }));
+        assert_eq!(res["status"], "error");
+
+        let res = post_rpc(port, "chat.start", serde_json::json!({ "agent": "vim", "cwd": dir.to_string_lossy() }));
+        assert_eq!(res["status"], "error");
+        let res = post_rpc(port, "chat.start", serde_json::json!({ "agent": "claude", "cwd": dir.join("missing").to_string_lossy() }));
+        assert_eq!(res["status"], "error");
+        let listed = post_rpc(port, "chat.list", serde_json::json!({}));
+        assert_eq!(listed["result"]["chats"].as_array().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_claude_chat_hands_over_to_the_terminal_and_back() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"init","response":{}}}' ;;
+    *'"subtype":"interrupt"'*) echo '{"type":"result","subtype":"error_during_execution","is_error":true}' ;;
+    *hang*) ;;
+    *'"type":"user"'*)
+      echo '{"type":"assistant","message":{"id":"m-'$$'","content":[{"type":"text","text":"pong"}]},"parent_tool_use_id":null}'
+      echo '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}' ;;
+  esac
+done
+"#;
+        let (port, dir, state) = chat_server_with("claude", script);
+        let sessions = dir.join("sessions");
+        *state.chat_sessions_root.lock().unwrap() = Some(sessions.clone());
+        let chat_id = start_chat(port, "claude", &dir);
+        let session = chat_state(port, &chat_id)["agent_session"].as_str().unwrap().to_string();
+        assert_eq!(session.len(), 36, "a session id is chosen up front: {session}");
+        let transcript = sessions.join("-tmp-project").join(format!("{session}.jsonl"));
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"made in the chat\"}}\n").unwrap();
+
+        // Busy: refused unless forced, which stops the turn first.
+        post_rpc(port, "chat.send", serde_json::json!({ "chat_id": chat_id, "text": "hang on" }));
+        let res = post_rpc(port, "chat.switch", serde_json::json!({ "chat_id": chat_id, "to": "terminal" }));
+        assert!(res["error"].as_str().unwrap_or("").starts_with("busy"), "{res}");
+        let res = post_rpc(port, "chat.switch", serde_json::json!({ "chat_id": chat_id, "to": "terminal", "force": true }));
+        assert_eq!(res["status"], "success", "{res}");
+        let pty_id = res["result"]["pty_id"].as_str().unwrap().to_string();
+        let (events, _) = chat_events_until(port, &chat_id, |e| has(e, "turn_end"));
+        let end = events.iter().find(|e| e["type"] == "turn_end").unwrap();
+        assert_eq!((end["stop"].as_str(), end.get("error")), (Some("interrupted"), None), "stopped, not failed: {end}");
+
+        // The agent's own UI continues the same session, in the chat's folder.
+        let out = pty_output(port, &pty_id, "HOOK=");
+        assert!(out.contains(&format!("TUI --resume {session}")), "{out}");
+        let st = chat_state(port, &chat_id);
+        assert_eq!((st["view"].as_str(), st["status"].as_str(), st["pty_id"].as_str()), (Some("terminal"), Some("terminal"), Some(pty_id.as_str())));
+        let res = post_rpc(port, "chat.send", serde_json::json!({ "chat_id": chat_id, "text": "hello?" }));
+        assert_eq!(res["status"], "error");
+
+        // Hooks from that terminal notify as the chat.
+        let hook = out.lines().find_map(|l| l.trim().strip_prefix("HOOK=")).unwrap().trim().to_string();
+        let hook_path = hook.splitn(4, '/').nth(3).map(|p| format!("/{p}")).unwrap();
+        let mut feed = TestWs::connect(port, "/events");
+        assert_eq!(http(port, "POST", &format!("{hook_path}/Start"), &[], "").0, 200);
+        assert_eq!(http(port, "POST", &format!("{hook_path}/Stop"), &[], "").0, 200);
+        let note = feed.recv_type("notify");
+        assert_eq!(note["chat_id"], chat_id.as_str(), "{note}");
+        assert!(note.get("pty_id").is_none());
+
+        // Turns made in the terminal land in its transcript...
+        let mut file = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(file, "{}", serde_json::json!({ "type": "user", "message": { "role": "user", "content": "fix it in the tui" } })).unwrap();
+        writeln!(file, "{}", serde_json::json!({ "type": "user", "isMeta": true, "message": { "role": "user", "content": "meta" } })).unwrap();
+        writeln!(file, "{}", serde_json::json!({ "type": "assistant", "message": { "id": "t1", "content": [{ "type": "tool_use", "id": "tu1", "name": "Bash", "input": { "command": "make fix" } }] } })).unwrap();
+        writeln!(file, "{}", serde_json::json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "tu1", "content": "fixed!" }] } })).unwrap();
+        writeln!(file, "{}", serde_json::json!({ "type": "assistant", "message": { "id": "t2", "content": [{ "type": "text", "text": "All fixed" }] } })).unwrap();
+        writeln!(file, "{}", serde_json::json!({ "type": "assistant", "message": { "id": "t3", "model": "<synthetic>", "content": [{ "type": "text", "text": "No response requested." }] } })).unwrap();
+        writeln!(file, "{}", serde_json::json!({ "type": "summary", "summary": "x" })).unwrap();
+        drop(file);
+
+        // An agent that has just opened (again) is idle, so leaving needs no force...
+        assert_eq!(http(port, "POST", &format!("{hook_path}/SessionStart"), &[], "").0, 200);
+        // ...and come back with it.
+        let res = post_rpc(port, "chat.switch", serde_json::json!({ "chat_id": chat_id, "to": "chat" }));
+        assert_eq!(res["status"], "success", "{res}");
+        assert!(post_rpc(port, "pty.list", serde_json::json!({}))["result"]["sessions"].as_array().unwrap().is_empty(), "the terminal is closed");
+        let (events, st) = chat_events_until(port, &chat_id, |e| e.iter().any(|x| x["marker"] == "chat"));
+        assert_eq!(st["view"], "chat");
+        let imported: Vec<&Value> = events.iter().filter(|e| e["via"] == "terminal").collect();
+        assert!(!events.iter().any(|e| e["text"] == "made in the chat" || e["text"] == "meta"), "only new turns: {events:#?}");
+        assert!(imported.iter().any(|e| e["type"] == "user" && e["text"] == "fix it in the tui"), "{imported:#?}");
+        assert!(imported.iter().any(|e| e["type"] == "text" && e["delta"] == "All fixed"));
+        assert!(!imported.iter().any(|e| e["delta"] == "No response requested."));
+        assert_eq!(tool_state(&events, "tu1")["output"], "fixed!");
+
+        // The chat carries on with a new protocol process.
+        post_rpc(port, "chat.send", serde_json::json!({ "chat_id": chat_id, "text": "ping" }));
+        let (events, st) = chat_events_until(port, &chat_id, |e| e.iter().filter(|x| x["type"] == "turn_end").count() >= 2);
+        assert_eq!(joined_text(&events[events.len() - 3..]), "pong");
+        assert_eq!(st["status"], "idle");
+        assert!(!has(&events, "exit"), "handing over is not exiting: {events:#?}");
+
+        post_rpc(port, "chat.close", serde_json::json!({ "chat_id": chat_id }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_antigravity_chat_brings_back_only_new_terminal_turns() {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":1}}' ;;
+    *'"method":"session/new"'*) echo '{"jsonrpc":"2.0","id":'$id',"result":{"sessionId":"conv-1"}}' ;;
+    *'"method":"session/load"'*)
+      for t in 'user_message_chunk","content":{"type":"text","text":"one"' 'agent_message_chunk","content":{"type":"text","text":"first"' 'user_message_chunk","content":{"type":"text","text":"two"' 'agent_message_chunk","content":{"type":"text","text":"second"'; do
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"conv-1","update":{"sessionUpdate":"'"$t"'}}}}'
+      done
+      echo '{"jsonrpc":"2.0","id":'$id',"result":{}}' ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"conv-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first"}}}}'
+      echo '{"jsonrpc":"2.0","id":'$id',"result":{"stopReason":"end_turn"}}' ;;
+  esac
+done
+"#;
+        let (port, dir, _) = chat_server_with("agy", script);
+        let chat_id = start_chat(port, "agy", &dir);
+        post_rpc(port, "chat.send", serde_json::json!({ "chat_id": chat_id, "text": "one" }));
+        chat_events_until(port, &chat_id, |e| has(e, "turn_end"));
+
+        let res = post_rpc(port, "chat.switch", serde_json::json!({ "chat_id": chat_id, "to": "terminal" }));
+        assert_eq!(res["status"], "success", "{res}");
+        let out = pty_output(port, res["result"]["pty_id"].as_str().unwrap(), "HOOK=");
+        assert!(out.contains("TUI --conversation conv-1"), "{out}");
+
+        let res = post_rpc(port, "chat.switch", serde_json::json!({ "chat_id": chat_id, "to": "chat" }));
+        assert_eq!(res["status"], "success", "{res}");
+        let (events, st) = chat_events_until(port, &chat_id, |e| e.iter().any(|x| x["delta"] == "second"));
+        let users: Vec<(&str, bool)> = events
+            .iter()
+            .filter(|e| e["type"] == "user")
+            .map(|e| (e["text"].as_str().unwrap(), e["via"] == "terminal"))
+            .collect();
+        assert_eq!(users, vec![("one", false), ("two", true)], "{events:#?}");
+        assert_eq!(events.iter().filter(|e| e["delta"] == "first").count(), 1, "replayed turns already shown are dropped");
+        assert_eq!(st["status"], "idle");
+        post_rpc(port, "chat.close", serde_json::json!({ "chat_id": chat_id }));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

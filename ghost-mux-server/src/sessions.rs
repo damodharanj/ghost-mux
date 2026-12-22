@@ -476,6 +476,26 @@ impl PtySession {
         self.seq
     }
 
+    /// The program in it has exited.
+    pub fn is_exited(&self) -> bool {
+        self.lock().exited
+    }
+
+    /// An agent in it is working on a turn (between its Start and Stop hooks).
+    pub fn agent_busy(&self) -> bool {
+        self.lock().agent_busy
+    }
+
+    /// Waits up to `timeout` for the program to exit; true if it did.
+    pub fn wait_exited(&self, timeout: Duration) -> bool {
+        let st = self.lock();
+        let (st, _) = self
+            .changed
+            .wait_timeout_while(st, timeout, |st| !st.exited)
+            .unwrap_or_else(|e| e.into_inner());
+        st.exited
+    }
+
     fn push_output(&self, bytes: &[u8]) {
         self.lock().scrollback.push(bytes);
         self.changed.notify_all();
@@ -504,12 +524,17 @@ impl PtySession {
             .map_err(|_| "Terminal input is closed".to_string())
     }
 
-    /// Records an agent lifecycle event (already normalized: Start, Stop or
+    /// Records an agent lifecycle event (already normalized: Ready, Start, Stop or
     /// PermissionRequest) and says whether it deserves the user's attention.
     pub fn set_agent_event(&self, event: &str) -> Option<Attention> {
         let mut st = self.lock();
         st.meta.last_event = Some(event.to_string());
         let attention = match event {
+            "Ready" => {
+                st.meta.running_agent = Some("ActiveAgent".to_string());
+                st.agent_busy = false;
+                None
+            }
             "Start" => {
                 st.meta.running_agent = Some("ActiveAgent".to_string());
                 st.agent_busy = true;

@@ -5,7 +5,7 @@
 const CACHE = 'ghost-mux-shell-v1';
 const SHELL = ['/', '/app.js', '/style.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/favicon.svg'];
 // Never cached: anything that carries session data or needs the server.
-const LIVE = /^\/(api|auth|push|hook|ws|events)(\/|$)/;
+const LIVE = /^\/(api|auth|push|hook|ws|events|chat)(\/|$)/;
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -73,19 +73,19 @@ self.addEventListener('push', (event) => {
       icon: '/icon-192.png',
       badge: '/icon-192.png',
       timestamp: data.ts || Date.now(),
-      data: { url: data.url || '/', ptyId: data.pty_id || null },
+      data: { url: data.url || '/', ptyId: data.pty_id || null, chatId: data.chat_id || null },
     });
   })());
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const { url = '/', ptyId = null } = event.notification.data || {};
+  const { url = '/', ptyId = null, chatId = null } = event.notification.data || {};
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const client = windows.find((c) => new URL(c.url).origin === self.location.origin);
     if (client) {
-      client.postMessage({ type: 'open-pty', ptyId });
+      client.postMessage(chatId ? { type: 'open-chat', chatId } : { type: 'open-pty', ptyId });
       return client.focus();
     }
     return self.clients.openWindow(url);

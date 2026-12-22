@@ -1,5 +1,11 @@
-import React, { useState, useEffect, useRef, useContext, createContext } from 'react';
+import React, { useState, useEffect, useRef, useContext } from 'react';
 import { createTerminalSession, shortPtyId, wsBaseUrl } from './terminalSession';
+import FolderPicker from './FolderPicker';
+import { Icon, GhostLogo } from './icons';
+import { TAB_ICON } from './tabIcons';
+import ChatTab from './ChatTab';
+import { AGENT_ICON, dropChatStore } from './chatSession';
+import { WorkspaceContext } from './workspaceContext';
 import { hasPushSubscription, reportUnauthorized, setAppBadge, showLocalNotification } from './security';
 
 // --- Workspace Layout tree node representation ---
@@ -182,7 +188,6 @@ const EXTRA_SPECIAL_KEYS = [
 ];
 
 // --- Workspace State Context ---
-const WorkspaceContext = createContext(null);
 
 // --- Component: Terminal Tab ---
 function TerminalTab({ ptyId }) {
@@ -562,26 +567,28 @@ function FileTreeNode({ entry, depth, expandedPaths, toggleExpanded, onOpenFile,
     }
   };
 
-  const icon = entry.is_dir ? '📁' : '📄';
+  const icon = entry.is_dir
+    ? <><Icon name="chevronRight" size={12} className={`tree-chevron ${isExpanded ? 'open' : ''}`} /><Icon name="folder" size={14} className="tree-folder" /></>
+    : <Icon name="file" size={14} className="tree-file" />;
 
   return (
     <div className="tree-node">
       <div className="tree-row" style={{ paddingLeft: `${depth * 14 + 8}px` }} onClick={handleRowClick}>
         <div className="tree-label">
-          <span className="tree-icon" style={{ marginRight: '6px' }}>{icon}</span>
+          <span className="tree-icon">{icon}</span>
           <span>{entry.name}</span>
         </div>
         <div className="tree-actions">
           {entry.is_dir ? (
             <>
-              <button className="tree-action-btn" title="New File" onClick={(e) => { e.stopPropagation(); onCreateFile(entry.path); }}>📄+</button>
-              <button className="tree-action-btn" title="New Folder" onClick={(e) => { e.stopPropagation(); onCreateFolder(entry.path); }}>📁+</button>
+              <button className="tree-action-btn" title="New File" onClick={(e) => { e.stopPropagation(); onCreateFile(entry.path); }}><Icon name="filePlus" size={13} /></button>
+              <button className="tree-action-btn" title="New Folder" onClick={(e) => { e.stopPropagation(); onCreateFolder(entry.path); }}><Icon name="folderPlus" size={13} /></button>
             </>
           ) : (
-            <button className="tree-action-btn" title="Edit File" onClick={(e) => { e.stopPropagation(); onOpenFile(entry.path); }}>✏️</button>
+            <button className="tree-action-btn" title="Edit File" onClick={(e) => { e.stopPropagation(); onOpenFile(entry.path); }}><Icon name="pencil" size={12} /></button>
           )}
-          <button className="tree-action-btn" title="Rename" onClick={(e) => { e.stopPropagation(); onRename(entry.path, entry.name); }}>🔄</button>
-          <button className="tree-action-btn tree-action-delete" title="Delete" onClick={(e) => { e.stopPropagation(); onDelete(entry.path, entry.is_dir); }}>✕</button>
+          <button className="tree-action-btn" title="Rename" onClick={(e) => { e.stopPropagation(); onRename(entry.path, entry.name); }}><Icon name="pencil" size={12} /></button>
+          <button className="tree-action-btn tree-action-delete" title="Delete" onClick={(e) => { e.stopPropagation(); onDelete(entry.path, entry.is_dir); }}><Icon name="trash" size={12} /></button>
         </div>
       </div>
       {entry.is_dir && isExpanded && (
@@ -687,11 +694,11 @@ function ExplorerTab({ onOpenFile }) {
   return (
     <div className="panel-explorer-wrapper" style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
       <div className="panel-explorer-header">
-        <span>Workspace Directory Tree</span>
+        <span>Files</span>
         <div className="explorer-actions">
-          <button className="action-btn" title="New File" onClick={() => handleCreateFile(rootPath)}>📄+</button>
-          <button className="action-btn" title="New Folder" onClick={() => handleCreateFolder(rootPath)}>📁+</button>
-          <button className="action-btn" title="Refresh" onClick={handleRefresh}>🔄</button>
+          <button className="action-btn" title="New File" onClick={() => handleCreateFile(rootPath)}><Icon name="filePlus" size={14} /></button>
+          <button className="action-btn" title="New Folder" onClick={() => handleCreateFolder(rootPath)}><Icon name="folderPlus" size={14} /></button>
+          <button className="action-btn" title="Refresh" onClick={handleRefresh}><Icon name="refresh" size={14} /></button>
         </div>
       </div>
       <div className="file-tree" style={{ flex: 1, overflow: 'auto' }}>
@@ -789,7 +796,7 @@ function GitTab() {
       <div className="panel-git-wrapper">
         <div className="panel-git-header">
           <span className="git-branch-title">Git: <strong>None</strong></span>
-          <button className="action-btn" onClick={loadStatus}>🔄</button>
+          <button className="action-btn" title="Refresh" aria-label="Refresh" onClick={loadStatus}><Icon name="refresh" size={14} /></button>
         </div>
         <div className="sessions-placeholder">{gitStatus.error}</div>
       </div>
@@ -802,7 +809,7 @@ function GitTab() {
     <div className="panel-git-wrapper" style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
       <div className="panel-git-header">
         <span className="git-branch-title">Git: <strong>{gitStatus.branch || 'no branch'}</strong></span>
-        <button className="action-btn" onClick={loadStatus}>🔄</button>
+        <button className="action-btn" title="Refresh" aria-label="Refresh" onClick={loadStatus}><Icon name="refresh" size={14} /></button>
       </div>
       <div className="panel-git-changes-view" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div className="git-section-title" style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 8px' }}>
@@ -893,6 +900,8 @@ function TabContentRenderer({ tab, nodeId, onOpenFile }) {
       return <GitTab />;
     case 'diagnostics':
       return <DiagnosticsTab />;
+    case 'chat':
+      return <ChatTab tab={tab} />;
     default:
       return <div className="sessions-placeholder">Unknown tab type: {type}</div>;
   }
@@ -900,7 +909,7 @@ function TabContentRenderer({ tab, nodeId, onOpenFile }) {
 
 // --- Component: Workspace Panel Leaf ---
 function WorkspaceLeaf({ node, activePanelId, setActivePanelId, onSplit, onClosePanel, onTabChange, onAddTab, onCloseTab, onOpenFile }) {
-  const { attention } = useContext(WorkspaceContext);
+  const { attention, chats } = useContext(WorkspaceContext);
   const isActive = activePanelId === node.id;
   const activeTab = node.tabs[node.activeTabIndex];
   const [showDropdown, setShowDropdown] = useState(false);
@@ -949,32 +958,47 @@ function WorkspaceLeaf({ node, activePanelId, setActivePanelId, onSplit, onClose
                   onTabChange(node.id, idx);
                 }}
               >
-                {tab.type === 'terminal' && attention[tab.data.ptyId] && (
-                  <span className={`attention-dot attention-${attention[tab.data.ptyId]}`} title={ATTENTION_LABEL[attention[tab.data.ptyId]]} />
+                {attention[tabTarget(tab)] && (
+                  <span className={`attention-dot attention-${attention[tabTarget(tab)]}`} title={ATTENTION_LABEL[attention[tabTarget(tab)]]} />
+                )}
+                {tab.type === 'chat' ? (
+                  <span className={`tab-agent-icon agent-${tab.data.agent || 'other'}`}>
+                    {chats.some((c) => c.chat_id === tab.data.chatId && c.view === 'terminal') ? <Icon name="terminal" size={13} /> : (AGENT_ICON[tab.data.agent] || <Icon name="sparkle" size={13} />)}
+                  </span>
+                ) : (
+                  <Icon name={TAB_ICON[tab.type] || 'file'} size={13} className="tab-type-icon" />
                 )}
                 <span className="tab-title">{tab.title}</span>
                 <span
                   className="tab-close"
+                  role="button"
+                  aria-label={`Close ${tab.title}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onCloseTab(node.id, idx);
                   }}
                 >
-                  &times;
+                  <Icon name="x" size={12} strokeWidth={2.2} />
                 </span>
               </div>
             );
           })}
           {/* Add Tab Button */}
           <div ref={dropdownRef} className="add-tab-btn-container" style={{ position: 'relative', alignSelf: 'center' }}>
-            <button className="add-tab-btn" onClick={(e) => { e.stopPropagation(); setShowDropdown(!showDropdown); }}>+</button>
+            <button className="add-tab-btn" title="New tab" aria-label="New tab" onClick={(e) => { e.stopPropagation(); setShowDropdown(!showDropdown); }}><Icon name="plus" size={14} /></button>
             {showDropdown && (
-              <div className="add-tab-dropdown show" style={{ position: 'absolute', top: '100%', left: 0, zIndex: 1000, minWidth: '120px' }}>
-                <div className="dropdown-item" onClick={() => handleAddTab('terminal')}>Terminal</div>
-                <div className="dropdown-item" onClick={() => handleAddTab('explorer')}>Explorer</div>
-                <div className="dropdown-item" onClick={() => handleAddTab('git')}>Git Status</div>
-                <div className="dropdown-item" onClick={() => handleAddTab('browser')}>Web Browser</div>
-                <div className="dropdown-item" onClick={() => handleAddTab('diagnostics')}>Diagnostics</div>
+              <div className="add-tab-dropdown show" style={{ position: 'fixed', zIndex: 1000 }} ref={(el) => {
+                // Fixed so the panel's overflow doesn't clip it; placed under the + button.
+                if (!el || !dropdownRef.current) return;
+                const r = dropdownRef.current.getBoundingClientRect();
+                el.style.top = `${r.bottom + 6}px`;
+                el.style.left = `${Math.min(r.left, window.innerWidth - el.offsetWidth - 8)}px`;
+              }}>
+                {NEW_TAB_TYPES.map(([type, label]) => (
+                  <div key={type} className="dropdown-item" onClick={() => handleAddTab(type)}>
+                    <Icon name={TAB_ICON[type]} size={14} /> {label}
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -982,9 +1006,9 @@ function WorkspaceLeaf({ node, activePanelId, setActivePanelId, onSplit, onClose
 
         {/* Panel Toolbar */}
         <div className="panel-toolbar">
-          <button className="toolbar-btn" title="Split Horizontally" onClick={(e) => { e.stopPropagation(); onSplit(node.id, 'hsplit'); }}>⬜→</button>
-          <button className="toolbar-btn" title="Split Vertically" onClick={(e) => { e.stopPropagation(); onSplit(node.id, 'vsplit'); }}>⬜↓</button>
-          <button className="toolbar-btn close-btn" title="Close Panel" onClick={(e) => { e.stopPropagation(); onClosePanel(node.id); }}>✕</button>
+          <button className="toolbar-btn" title="Split right" aria-label="Split right" onClick={(e) => { e.stopPropagation(); onSplit(node.id, 'hsplit'); }}><Icon name="splitH" size={14} /></button>
+          <button className="toolbar-btn" title="Split down" aria-label="Split down" onClick={(e) => { e.stopPropagation(); onSplit(node.id, 'vsplit'); }}><Icon name="splitV" size={14} /></button>
+          <button className="toolbar-btn close-btn" title="Close panel" aria-label="Close panel" onClick={(e) => { e.stopPropagation(); onClosePanel(node.id); }}><Icon name="x" size={14} /></button>
         </div>
       </div>
 
@@ -997,7 +1021,7 @@ function WorkspaceLeaf({ node, activePanelId, setActivePanelId, onSplit, onClose
             onOpenFile={onOpenFile}
           />
         ) : (
-          <div className="sessions-placeholder">No active tabs. Click + to add.</div>
+          <div className="sessions-placeholder">No tabs open. Use + to add one.</div>
         )}
       </div>
     </div>
@@ -1115,7 +1139,26 @@ function WorkspaceNode({ node, activePanelId, setActivePanelId, onSplit, onClose
   );
 }
 
+const NEW_TAB_TYPES = [
+  ['terminal', 'Terminal'],
+  ['chat', 'Agent chat'],
+  ['explorer', 'Explorer'],
+  ['git', 'Git status'],
+  ['browser', 'Web browser'],
+  ['diagnostics', 'Diagnostics'],
+];
+
 const ATTENTION_LABEL = { finished: 'Finished', needs_input: 'Needs input' };
+const CHAT_STATUS_LABEL = { starting: 'Starting', idle: 'Ready', running: 'Working', waiting: 'Needs answer', exited: 'Stopped', terminal: 'In terminal', switching: 'Switching' };
+
+// The server session a tab shows (a terminal or an agent chat), keyed the way
+// notifications and attention are.
+function tabTarget(tab) {
+  if (!tab || !tab.data) return null;
+  if (tab.type === 'terminal') return tab.data.ptyId || null;
+  if (tab.type === 'chat') return tab.data.chatId || null;
+  return null;
+}
 
 // --- Component: agent notification toasts ---
 function Toasts({ toasts, onOpen, onDismiss }) {
@@ -1146,11 +1189,14 @@ function App({ onOpenSettings }) {
   });
   const [isConnected, setIsConnected] = useState(false);
   const [sessions, setSessions] = useState([]);
+  const [chats, setChats] = useState([]);
   const [ptyStatus, setPtyStatus] = useState({});
   // Terminals whose agent finished or needs input since the user last looked.
   const [attention, setAttention] = useState({});
   const [toasts, setToasts] = useState([]);
   const handleNoteRef = useRef(() => {});
+  // Terminals and chats currently on screen (see visiblePtyIds).
+  const visibleRef = useRef([]);
   const openPtyRef = useRef(() => {});
 
   // Workspaces State
@@ -1269,10 +1315,11 @@ function App({ onOpenSettings }) {
         reportUnauthorized();
         throw new Error('Not logged in');
       }
-      if (!response.ok) {
+      // Failed methods answer 500 with the reason in the body.
+      const data = await response.json().catch(() => null);
+      if (!data) {
         throw new Error(`HTTP Error ${response.status}`);
       }
-      const data = await response.json();
       if (data.status === 'success') {
         return data.result;
       } else {
@@ -1289,6 +1336,7 @@ function App({ onOpenSettings }) {
       const result = await callRpc('pty.list');
       setIsConnected(true);
       setSessions(result.sessions || []);
+      callRpc('chat.list').then((r) => setChats(r.chats || [])).catch(() => {});
 
       try {
         const wsResult = await callRpc('workspaces.list');
@@ -1312,21 +1360,20 @@ function App({ onOpenSettings }) {
     }
   };
 
-  const handleAddWorkspace = async () => {
-    const path = prompt("Enter absolute path for new repository/workspace:");
-    if (!path) return;
-    try {
-      const res = await callRpc('workspaces.add', { path });
-      setWorkspaces(prev => {
-        if (!prev.some(w => w.path === res.workspace.path)) {
-          return [...prev, res.workspace];
-        }
-        return prev;
-      });
-      setActiveWorkspacePath(res.workspace.path);
-    } catch (err) {
-      alert("Failed to add workspace: " + err.message);
-    }
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const handleAddWorkspace = () => setFolderPickerOpen(true);
+
+  // Errors are shown inside the picker, which stays open.
+  const addWorkspace = async (path) => {
+    const res = await callRpc('workspaces.add', { path });
+    setWorkspaces(prev => {
+      if (!prev.some(w => w.path === res.workspace.path)) {
+        return [...prev, res.workspace];
+      }
+      return prev;
+    });
+    setActiveWorkspacePath(res.workspace.path);
+    setFolderPickerOpen(false);
   };
 
   const handleRemoveWorkspace = async (pathToRemove) => {
@@ -1411,6 +1458,7 @@ function App({ onOpenSettings }) {
         }
         if (msg.type === 'sessions') {
           setSessions(msg.sessions || []);
+          if (msg.chats) setChats(msg.chats);
           setIsConnected(true);
         } else if (msg.type === 'notify') {
           handleNoteRef.current(msg);
@@ -1576,13 +1624,119 @@ function App({ onOpenSettings }) {
     }
   };
 
+  // --- Agent chats ---
+  // Like terminals, a chat keeps running on the server when its tab closes; one
+  // whose agent already stopped is cleaned up along with its last view.
+  const chatViews = (chatId) => (rootNode
+    ? getAllLeaves(rootNode).flatMap((leaf) => leaf.tabs).filter((t) => t.type === 'chat' && t.data.chatId === chatId).length
+    : 0);
+
+  const detachChat = (chatId) => {
+    if (chatViews(chatId) > 1) return;
+    dropChatStore(chatId);
+    const chat = chats.find((c) => c.chat_id === chatId);
+    if (chat && chat.pty_id && activeTerminals[chat.pty_id]) {
+      activeTerminals[chat.pty_id].close();
+      delete activeTerminals[chat.pty_id];
+    }
+    if (chat && chat.exited) callRpc('chat.close', { chat_id: chatId }).catch(() => {});
+  };
+
+  const chatTab = (chat) => ({
+    id: nextNodeId++,
+    type: 'chat',
+    title: chat ? (chat.title || chat.agent_label) : 'Agent Chat',
+    data: { chatId: chat ? chat.chat_id : null, agent: chat ? chat.agent : null },
+  });
+
+  const attachChatToWorkspace = (chatId) => {
+    const chat = chats.find((c) => c.chat_id === chatId) || { chat_id: chatId };
+    let newRoot = rootNode;
+    if (!newRoot) {
+      newRoot = new LayoutNode('leaf', nextNodeId++);
+      newRoot.tabs.push(chatTab(chat));
+      setRootNode(newRoot);
+      setActivePanelId(newRoot.id);
+      setActiveMobileNodeId(newRoot.id);
+      persistLayout(newRoot);
+      return;
+    }
+    for (const leaf of getAllLeaves(newRoot)) {
+      const idx = leaf.tabs.findIndex((t) => t.type === 'chat' && t.data.chatId === chatId);
+      if (idx !== -1) {
+        leaf.activeTabIndex = idx;
+        setActivePanelId(leaf.id);
+        setActiveMobileNodeId(leaf.id);
+        setRootNode({ ...newRoot });
+        persistLayout(newRoot);
+        return;
+      }
+    }
+    let target = findNodeById(newRoot, activePanelId) || getAllLeaves(newRoot)[0];
+    target.tabs.push(chatTab(chat));
+    target.activeTabIndex = target.tabs.length - 1;
+    setActivePanelId(target.id);
+    setActiveMobileNodeId(target.id);
+    setRootNode({ ...newRoot });
+    persistLayout(newRoot);
+  };
+
+  // Opens a fresh chat tab (it shows the agent picker).
+  const newChatTab = () => {
+    if (!rootNode) {
+      const root = new LayoutNode('leaf', nextNodeId++);
+      root.tabs.push(chatTab(null));
+      setRootNode(root);
+      setActivePanelId(root.id);
+      setActiveMobileNodeId(root.id);
+      persistLayout(root);
+      return;
+    }
+    const target = findNodeById(rootNode, isMobile ? activeMobileNodeId : activePanelId) || getAllLeaves(rootNode)[0];
+    handleAddTab(target.id, 'chat');
+    setActiveMobileNodeId(target.id);
+  };
+
+  const endChat = async (chat) => {
+    if (!chat.exited && !confirm(`End this ${chat.agent_label} chat? The agent stops for every tab and device.`)) return;
+    try {
+      await callRpc('chat.close', { chat_id: chat.chat_id });
+    } catch {
+      // already gone
+    }
+    dropChatStore(chat.chat_id);
+    if (rootNode) {
+      getAllLeaves(rootNode).forEach((leaf) => {
+        leaf.tabs = leaf.tabs.filter((t) => !(t.type === 'chat' && t.data.chatId === chat.chat_id));
+        if (leaf.activeTabIndex >= leaf.tabs.length) leaf.activeTabIndex = Math.max(0, leaf.tabs.length - 1);
+      });
+      setRootNode({ ...rootNode });
+      persistLayout(rootNode);
+    }
+    checkConnection();
+  };
+
+  // A chat tab picked its agent, or went back to the picker.
+  const updateTab = (tab, patch) => {
+    if (patch.title) tab.title = patch.title;
+    Object.assign(tab.data, patch.data || {});
+    if (rootNode) {
+      setRootNode({ ...rootNode });
+      persistLayout(rootNode);
+    }
+  };
+
   // --- Agent notifications ---
   const dismissToast = (id) => setToasts((prev) => prev.filter((t) => t.id !== id));
 
-  handleNoteRef.current = async (note) => {
-    setAttention((prev) => ({ ...prev, [note.pty_id]: note.kind }));
-    if (document.visibilityState === 'visible') {
-      setToasts((prev) => [...prev.filter((t) => t.pty_id !== note.pty_id), note].slice(-4));
+  handleNoteRef.current = async (raw) => {
+    const note = { ...raw, target: raw.pty_id || raw.chat_id };
+    const onScreen = document.visibilityState === 'visible';
+    // Already in front of the user: nothing to announce.
+    if (onScreen && visibleRef.current.includes(note.target)) return;
+    setAttention((prev) => ({ ...prev, [note.target]: note.kind }));
+    if (onScreen) {
+      setToasts((prev) => [...prev.filter((t) => t.target !== note.target), note].slice(-4));
       setTimeout(() => dismissToast(note.id), 10000);
       if (navigator.vibrate) navigator.vibrate(note.kind === 'needs_input' ? [80, 60, 80] : 60);
     } else if (!(await hasPushSubscription())) {
@@ -1597,12 +1751,19 @@ function App({ onOpenSettings }) {
     attachPtyToWorkspace(ptyId);
     setSidebarMobileOpen(false);
   };
+  const openChatRef = useRef(() => {});
+  openChatRef.current = (chatId) => {
+    if (!chatId) return;
+    attachChatToWorkspace(chatId);
+    setSidebarMobileOpen(false);
+  };
 
   // A notification was clicked (the service worker forwards it), or the app was
   // opened from one with `?pty=<id>`.
   useEffect(() => {
     const onMessage = (event) => {
       if (event.data?.type === 'open-pty') openPtyRef.current(event.data.ptyId);
+      if (event.data?.type === 'open-chat') openChatRef.current(event.data.chatId);
     };
     navigator.serviceWorker?.addEventListener('message', onMessage);
     return () => navigator.serviceWorker?.removeEventListener('message', onMessage);
@@ -1616,6 +1777,14 @@ function App({ onOpenSettings }) {
     // Let the workspace's saved layout load first, then add the terminal to it.
     setTimeout(() => openPtyRef.current(ptyId), 50);
   }, [sessions, activeWorkspacePath]);
+  const pendingChat = useRef(new URLSearchParams(location.search).get('chat'));
+  useEffect(() => {
+    const chatId = pendingChat.current;
+    if (!chatId || !activeWorkspacePath || !chats.some((c) => c.chat_id === chatId)) return;
+    pendingChat.current = null;
+    history.replaceState(null, '', location.pathname);
+    setTimeout(() => openChatRef.current(chatId), 50);
+  }, [chats, activeWorkspacePath]);
 
   // Terminals the user is looking at no longer need attention.
   const visiblePtyIds = rootNode
@@ -1624,10 +1793,11 @@ function App({ onOpenSettings }) {
         const leaves = getAllLeaves(rootNode);
         const leaf = leaves.find((l) => l.id === activeMobileNodeId) || leaves[0];
         const tab = leaf && leaf.tabs[leaf.activeTabIndex];
-        return tab && tab.type === 'terminal' ? [tab.data.ptyId] : [];
+        return tabTarget(tab) ? [tabTarget(tab)] : [];
       })()
-      : getAllLeaves(rootNode).map((l) => l.tabs[l.activeTabIndex]).filter((t) => t && t.type === 'terminal').map((t) => t.data.ptyId))
+      : getAllLeaves(rootNode).map((l) => tabTarget(l.tabs[l.activeTabIndex])).filter(Boolean))
     : [];
+  visibleRef.current = visiblePtyIds;
   const visibleKey = visiblePtyIds.join(',');
   useEffect(() => {
     const clear = () => {
@@ -1646,14 +1816,14 @@ function App({ onOpenSettings }) {
   }, [visibleKey, attention]);
   useEffect(() => {
     // Forget sessions that are gone, and keep the app icon badge in step.
-    const live = new Set(sessions.map((s) => s.pty_id));
+    const live = new Set([...sessions.map((s) => s.pty_id), ...chats.map((c) => c.chat_id)]);
     const ids = Object.keys(attention);
     if (isConnected && ids.some((id) => !live.has(id))) {
       setAttention((prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => live.has(id))));
       return;
     }
     setAppBadge(ids.length);
-  }, [attention, sessions, isConnected]);
+  }, [attention, sessions, chats, isConnected]);
 
   // Real-time terminal state updater
   const onPtyEvent = (ptyId, runningAgent, lastEvent) => {
@@ -1717,6 +1887,9 @@ function App({ onOpenSettings }) {
       node.tabs.forEach(tab => {
         if (tab.type === 'terminal' && tab.data.ptyId) {
           detachTerminal(tab.data.ptyId);
+        }
+        if (tab.type === 'chat' && tab.data.chatId) {
+          detachChat(tab.data.chatId);
         }
       });
     }
@@ -1799,6 +1972,7 @@ function App({ onOpenSettings }) {
       if (type === 'git') title = 'Git Status';
       else if (type === 'browser') title = 'Browser';
       else if (type === 'diagnostics') title = 'Diagnostics';
+      else if (type === 'chat') title = 'Agent Chat';
 
       node.tabs.push({
         id: nextNodeId++,
@@ -1825,6 +1999,9 @@ function App({ onOpenSettings }) {
     const tab = node.tabs[index];
     if (tab && tab.type === 'terminal' && tab.data.ptyId) {
       detachTerminal(tab.data.ptyId);
+    }
+    if (tab && tab.type === 'chat' && tab.data.chatId) {
+      detachChat(tab.data.chatId);
     }
 
     node.tabs.splice(index, 1);
@@ -1962,7 +2139,19 @@ function App({ onOpenSettings }) {
     activeWorkspacePath,
     activeWorkspaceName,
     isMobile,
-    attention
+    attention,
+    updateTab,
+    sessions,
+    chats,
+    // A chat shows its agent's own UI with the regular terminal view.
+    renderTerminal: (ptyId) => <TerminalTab ptyId={ptyId} />,
+    releaseTerminal: (ptyId) => {
+      const session = activeTerminals[ptyId];
+      if (session) {
+        session.close();
+        delete activeTerminals[ptyId];
+      }
+    }
   };
 
   // Mobile Workspace render elements — flatten ALL tabs across ALL leaves so every tab is visible
@@ -1983,8 +2172,12 @@ function App({ onOpenSettings }) {
   const activeMobileTab = activeMobileLeaf ? activeMobileLeaf.tabs[activeMobileLeaf.activeTabIndex] : null;
   const activeMobileTargetId = activeMobileLeaf ? activeMobileLeaf.id : activePanelId;
 
+  const chatInTerminal = (tab) => chats.some((c) => c.chat_id === tab.data.chatId && c.view === 'terminal');
+  // Terminals a chat handed its conversation to are shown inside that chat.
+  const chatPtys = new Set(chats.map((c) => c.pty_id).filter(Boolean));
+
   // Every session on the server, this workspace's first (server order is oldest first).
-  const sortedSessions = [...sessions].sort(
+  const sortedSessions = [...sessions].filter((s) => !chatPtys.has(s.pty_id)).sort(
     (a, b) => (a.cwd === activeWorkspacePath ? 0 : 1) - (b.cwd === activeWorkspacePath ? 0 : 1)
   );
 
@@ -1993,18 +2186,7 @@ function App({ onOpenSettings }) {
     closePtyFromServer(s.pty_id);
   };
 
-  const getTabIcon = (type) => {
-    switch (type) {
-      case 'terminal': return '>_';
-      case 'editor': return '✎';
-      case 'diff': return '±';
-      case 'explorer': return '▤';
-      case 'git': return '⎇';
-      case 'browser': return '◎';
-      case 'diagnostics': return '⚠';
-      default: return '•';
-    }
-  };
+  const getTabIcon = (type) => <Icon name={TAB_ICON[type] || 'file'} size={14} />;
 
   return (
     <WorkspaceContext.Provider value={contextValue}>
@@ -2014,7 +2196,8 @@ function App({ onOpenSettings }) {
           <div className="brand">
             <button
               className="sidebar-toggle-btn"
-              title="Toggle Sidebar"
+              title="Toggle sidebar"
+              aria-label="Toggle sidebar"
               onClick={() => {
                 if (isMobile) {
                   setSidebarMobileOpen(!sidebarMobileOpen);
@@ -2023,49 +2206,30 @@ function App({ onOpenSettings }) {
                 }
               }}
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="3" y1="12" x2="21" y2="12"></line>
-                <line x1="3" y1="6" x2="21" y2="6"></line>
-                <line x1="3" y1="18" x2="21" y2="18"></line>
-              </svg>
+              <Icon name={isMobile ? 'menu' : 'sidebar'} size={18} />
             </button>
-            <svg className="logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M9 10h.01" />
-              <path d="M15 10h.01" />
-              <path d="M10 13a2 2 0 0 0 4 0" />
-              <path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z" />
-            </svg>
-            <span className="title">GHOST-MUX</span>
-            <span className="badge badge-primary">Web Client</span>
+            <span className="logo"><GhostLogo size={15} /></span>
+            <span className="title">Ghost-mux</span>
           </div>
 
           <div className="header-controls">
             {/* Connection settings input */}
-            <div className="input-group">
-              <span className="input-label">Server</span>
-              <input type="text" value={serverUrl} onChange={handleServerUrlChange} placeholder="http://127.0.0.1:3030" />
-            </div>
-
-            {/* Offline/Online connection status indicator */}
-            <div className={`status-badge ${isConnected ? 'status-online' : 'status-offline'}`}>
-              <span className="status-indicator"></span>
-              <span className="status-text">{isConnected ? 'Connected' : 'Disconnected'}</span>
+            <div className={`input-group ${isConnected ? 'is-online' : 'is-offline'}`} title={isConnected ? 'Connected' : 'Disconnected'}>
+              <span className={`status-indicator ${isConnected ? 'on' : 'off'}`} aria-label={isConnected ? 'Connected' : 'Disconnected'} />
+              <input type="text" value={serverUrl} onChange={handleServerUrlChange} placeholder="http://127.0.0.1:3030" aria-label="Server address" />
             </div>
 
             {onOpenSettings && (
               <button type="button" className="header-icon-btn" onClick={onOpenSettings} title="Security & notifications" aria-label="Security and notifications">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
-                  <path d="M13.73 21a2 2 0 0 1-3.46 0" />
-                </svg>
+                <Icon name="bell" size={17} />
                 {Object.keys(attention).length > 0 && <span className="header-icon-dot" />}
               </button>
             )}
 
             {/* Topbar Spawn Terminal fallback */}
             {isConnected && (
-              <button className="btn btn-accent header-spawn-btn" onClick={spawnRootTerminal} title="Spawn Terminal">
-                {isMobile ? '+ Term' : 'Spawn Terminal'}
+              <button className="btn btn-accent header-spawn-btn" onClick={spawnRootTerminal} title="New terminal">
+                <Icon name="plus" size={15} strokeWidth={2.2} /> {isMobile ? 'Term' : 'New terminal'}
               </button>
             )}
           </div>
@@ -2127,23 +2291,13 @@ function App({ onOpenSettings }) {
             {/* Sidebar Rail */}
             <div className="sidebar-rail">
               <button className={`rail-btn ${activeSidebarTab === 'explorer' ? 'active' : ''}`} onClick={() => setActiveSidebarTab('explorer')} title="File Explorer">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                </svg>
+                <Icon name="folder" size={19} />
               </button>
               <button className={`rail-btn ${activeSidebarTab === 'git' ? 'active' : ''}`} onClick={() => setActiveSidebarTab('git')} title="Source Control">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="18" cy="18" r="3" />
-                  <circle cx="6" cy="6" r="3" />
-                  <circle cx="6" cy="18" r="3" />
-                  <path d="M18 15V9a4 4 0 0 0-4-4H9M6 9v6" />
-                </svg>
+                <Icon name="git" size={19} />
               </button>
-              <button className={`rail-btn ${activeSidebarTab === 'sessions' ? 'active' : ''}`} onClick={() => setActiveSidebarTab('sessions')} title="PTY Sessions">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="2" y="3" width="20" height="14" rx="2" />
-                  <path d="M8 21h8M12 17v4" />
-                </svg>
+              <button className={`rail-btn ${activeSidebarTab === 'sessions' ? 'active' : ''}`} onClick={() => setActiveSidebarTab('sessions')} title="Sessions">
+                <Icon name="monitor" size={19} />
               </button>
             </div>
 
@@ -2167,7 +2321,7 @@ function App({ onOpenSettings }) {
               {activeSidebarTab === 'sessions' && (
                 <div className="sidebar-content active" id="tab-sessions">
                   <div className="sidebar-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <h4>PTY Sessions</h4>
+                    <h4>Sessions</h4>
                     <button className="btn btn-accent btn-sm" onClick={async () => {
                       try {
                         const res = await callRpc('pty.spawn', { cwd: activeWorkspacePath || '.' });
@@ -2176,9 +2330,39 @@ function App({ onOpenSettings }) {
                       } catch (err) {
                         alert(err.message);
                       }
-                    }}>+ New</button>
+                    }}><Icon name="plus" size={13} /> Terminal</button>
                   </div>
                   <div className="sessions-list" style={{ padding: '8px', overflowY: 'auto', flex: 1 }}>
+                    <div className="sessions-section-head">
+                      <span>Agent chats</span>
+                      <button className="btn btn-accent btn-sm" onClick={() => { newChatTab(); setSidebarMobileOpen(false); }}><Icon name="plus" size={13} /> Chat</button>
+                    </div>
+                    {chats.length === 0 && <div className="sessions-placeholder sessions-placeholder-sm">No agent chats yet.</div>}
+                    {chats.map((c) => {
+                      const isAttached = rootNode ? getAllLeaves(rootNode).some((leaf) => leaf.tabs.some((t) => t.type === 'chat' && t.data.chatId === c.chat_id)) : false;
+                      return (
+                        <div key={c.chat_id} className={`session-card ${isAttached ? 'active' : ''}`}>
+                          <div className="session-card-header">
+                            <span className="session-id">{AGENT_ICON[c.agent] || '✦'} {c.title || c.agent_label}</span>
+                            <span className="session-size">{c.agent_label}</span>
+                          </div>
+                          <div className="session-cwd" title={c.cwd}>{c.cwd}</div>
+                          <div className="session-details" style={{ margin: '6px 0', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                            <span className={`badge chat-badge-${c.status}`}>{CHAT_STATUS_LABEL[c.status] || c.status}</span>
+                            {attention[c.chat_id] && <span className={`badge attention-badge attention-${attention[c.chat_id]}`}>{ATTENTION_LABEL[attention[c.chat_id]]}</span>}
+                            {c.model && <span className="badge badge-muted">{c.model}</span>}
+                            {isAttached && <span className="badge badge-success">Open here</span>}
+                          </div>
+                          <div className="session-card-footer" style={{ display: 'flex', gap: '6px' }}>
+                            {!isAttached && (
+                              <button className="btn btn-primary btn-sm attach-btn" onClick={() => { attachChatToWorkspace(c.chat_id); setSidebarMobileOpen(false); }}>Open</button>
+                            )}
+                            <button className="btn btn-secondary btn-sm close-btn action-btn-danger" onClick={() => endChat(c)}>{c.exited ? 'Remove' : 'End'}</button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div className="sessions-section-head"><span>Terminals</span></div>
                     {sortedSessions.length === 0 ? (
                       <div className="sessions-placeholder">No sessions running on the server.</div>
                     ) : (
@@ -2202,7 +2386,7 @@ function App({ onOpenSettings }) {
                               {runningAgent && <span className="badge badge-primary">{runningAgent}</span>}
                               {lastEvent && <span className="badge badge-muted">{lastEvent}</span>}
                               <span className="badge badge-muted">{viewers === 0 ? 'Detached' : `${viewers} viewing`}</span>
-                              {isAttached && <span className="badge" style={{ backgroundColor: 'rgba(87, 201, 148, 0.2)', color: '#57c994', border: '1px solid rgba(87, 201, 148, 0.3)' }}>Open here</span>}
+                              {isAttached && <span className="badge badge-success">Open here</span>}
                               {s.cwd !== activeWorkspacePath && <span className="badge badge-muted">Other folder</span>}
                             </div>
                             <div className="session-card-footer" style={{ display: 'flex', gap: '6px' }}>
@@ -2231,13 +2415,13 @@ function App({ onOpenSettings }) {
             {!rootNode ? (
               <div className="empty-state">
                 <div className="empty-content">
-                  <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                    <rect x="3" y="3" width="18" height="18" rx="2" />
-                    <path d="M9 3v18M3 9h18" />
-                  </svg>
-                  <h3>No Active Layout</h3>
-                  <p>Connect to the headless IDE server or spawn a new terminal session to get started.</p>
-                  <button className="btn btn-accent" onClick={spawnRootTerminal}>Spawn New Session</button>
+                  <div className="empty-mark"><GhostLogo size={28} /></div>
+                  <h3>Your workspace is empty</h3>
+                  <p>Open a terminal or start a chat with a coding agent. Split panels to build any layout you like.</p>
+                  <div className="empty-actions">
+                    <button className="btn btn-accent btn-lg" onClick={spawnRootTerminal}><Icon name="terminal" size={15} /> New terminal</button>
+                    <button className="btn btn-secondary btn-lg" onClick={() => newChatTab()}><Icon name="sparkle" size={15} /> New agent chat</button>
+                  </div>
                 </div>
               </div>
             ) : isMobile ? (
@@ -2263,9 +2447,9 @@ function App({ onOpenSettings }) {
                             handleTabChange(leafId, tabIndex);
                           }}
                         >
-                          <span className="mobile-tab-icon" aria-hidden="true">{getTabIcon(tab.type)}</span>
-                          {activePtyId && attention[activePtyId] && (
-                            <span className={`attention-dot attention-${attention[activePtyId]}`} title={ATTENTION_LABEL[attention[activePtyId]]} />
+                          <span className="mobile-tab-icon" aria-hidden="true">{tab.type === 'chat' ? (chatInTerminal(tab) ? getTabIcon('terminal') : (AGENT_ICON[tab.data.agent] || getTabIcon('chat'))) : getTabIcon(tab.type)}</span>
+                          {tabTarget(tab) && attention[tabTarget(tab)] && (
+                            <span className={`attention-dot attention-${attention[tabTarget(tab)]}`} title={ATTENTION_LABEL[attention[tabTarget(tab)]]} />
                           )}
                           <span className="mobile-tab-title">{tab.title}</span>
                           {runningAgent && <span className="badge badge-primary mobile-tab-badge">{runningAgent}</span>}
@@ -2293,7 +2477,7 @@ function App({ onOpenSettings }) {
                       aria-expanded={mobileAddMenuOpen}
                       onClick={() => setMobileAddMenuOpen(prev => !prev)}
                     >
-                      +
+                      <Icon name="plus" size={18} />
                     </button>
                   </div>
                   {mobileAddMenuOpen && (
@@ -2315,7 +2499,18 @@ function App({ onOpenSettings }) {
                             }
                           }}
                         >
-                          <span>&gt;_</span> Terminal
+                          <span><Icon name="terminal" size={16} /></span> Terminal
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="mobile-add-tab-item"
+                          onClick={() => {
+                            setMobileAddMenuOpen(false);
+                            newChatTab();
+                          }}
+                        >
+                          <span><Icon name="sparkle" size={16} /></span> Agent Chat
                         </button>
                         <button
                           type="button"
@@ -2330,7 +2525,7 @@ function App({ onOpenSettings }) {
                             }
                           }}
                         >
-                          <span>▤</span> Explorer
+                          <span><Icon name="folder" size={16} /></span> Explorer
                         </button>
                         <button
                           type="button"
@@ -2345,7 +2540,7 @@ function App({ onOpenSettings }) {
                             }
                           }}
                         >
-                          <span>⎇</span> Git Status
+                          <span><Icon name="git" size={16} /></span> Git Status
                         </button>
                         <button
                           type="button"
@@ -2360,7 +2555,7 @@ function App({ onOpenSettings }) {
                             }
                           }}
                         >
-                          <span>◎</span> Browser
+                          <span><Icon name="globe" size={16} /></span> Browser
                         </button>
                         <button
                           type="button"
@@ -2375,7 +2570,7 @@ function App({ onOpenSettings }) {
                             }
                           }}
                         >
-                          <span>⚠</span> Diagnostics
+                          <span><Icon name="alert" size={16} /></span> Diagnostics
                         </button>
                       </div>
                     </>
@@ -2414,9 +2609,19 @@ function App({ onOpenSettings }) {
           onDismiss={dismissToast}
           onOpen={(t) => {
             dismissToast(t.id);
-            openPtyRef.current(t.pty_id);
+            if (t.chat_id) openChatRef.current(t.chat_id);
+            else openPtyRef.current(t.pty_id);
           }}
         />
+        {folderPickerOpen && (
+          <FolderPicker
+            callRpc={callRpc}
+            startPath={activeWorkspacePath}
+            existingPaths={workspaces.map(w => w.path)}
+            onPick={addWorkspace}
+            onClose={() => setFolderPickerOpen(false)}
+          />
+        )}
       </div>
     </WorkspaceContext.Provider>
   );

@@ -58,7 +58,11 @@ case "$EVENT_TYPE" in
   agent-turn-complete|task_complete|SessionEnd|sessionEnd|session_end|Stop|stop)
     EVENT_TYPE="Stop"
     ;;
-  task_started|SessionStart|sessionStart|session_start|Start|start|UserPromptSubmit)
+  SessionStart|sessionStart|session_start)
+    # Kept apart from Start: the agent is up, but not working on anything yet.
+    EVENT_TYPE="SessionStart"
+    ;;
+  task_started|Start|start|UserPromptSubmit)
     EVENT_TYPE="Start"
     ;;
   exec_approval_request|apply_patch_approval_request|request_user_input|PermissionRequest|permissionrequest)

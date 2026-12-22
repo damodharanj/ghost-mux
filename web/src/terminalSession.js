@@ -10,19 +10,20 @@ import { FitAddon } from 'xterm-addon-fit';
 import { reportUnauthorized } from './security';
 
 const THEME = {
-  background: '#1e1f22',
-  foreground: '#d4d4d4',
-  cursor: '#007acc',
-  cursorAccent: '#ffffff',
-  selectionBackground: 'rgba(0, 122, 204, 0.3)',
-  black: '#1e1f22',
-  red: '#f47067',
-  green: '#57c994',
-  yellow: '#d4c270',
-  blue: '#54b1ff',
-  magenta: '#db82ff',
-  cyan: '#5ffffe',
-  white: '#ffffff',
+  background: '#0f0f11',
+  foreground: '#d4d4d8',
+  cursor: '#d4d4d8',
+  cursorAccent: '#0f0f11',
+  selectionBackground: 'rgba(255, 255, 255, 0.16)',
+  black: '#27272a',
+  red: '#e5675e',
+  green: '#4cb782',
+  yellow: '#d6a454',
+  blue: '#608ce6',
+  magenta: '#b48ead',
+  cyan: '#5fb3b3',
+  white: '#e4e4e7',
+  brightBlack: '#71717a',
 };
 
 // The server sends a heartbeat every 15s; this much silence means the link is dead.
@@ -168,7 +169,7 @@ function attachTouchScroll(container, term) {
 export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
   const term = new Terminal({
     cursorBlink: true,
-    fontFamily: 'Fira Code, Menlo, Monaco, monospace',
+    fontFamily: "'JetBrains Mono', Menlo, Monaco, monospace",
     fontSize: window.innerWidth <= 768 ? 12 : 12.5,
     lineHeight: 1.2,
     scrollback: 10000,
