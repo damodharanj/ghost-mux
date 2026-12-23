@@ -20,6 +20,10 @@ use crate::ws::{Incoming, WsConn, WsReader};
 
 /// Output kept per session for replay and scrollback.
 pub const SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
+/// Most output replayed to a viewer that opens a session or comes back far behind.
+/// Agents redraw constantly, so the full scrollback is mostly stale frames, and
+/// parsing it all makes a phone's browser unusable.
+pub const REPLAY_BYTES: usize = 128 * 1024;
 /// Trim in batches rather than on every read.
 const TRIM_SLACK: usize = 256 * 1024;
 /// How far past the cut to look for a line start, so a replay rarely begins
@@ -179,20 +183,39 @@ impl Scrollback {
     }
 
     fn trim(&mut self) {
-        let len = self.buf.len();
-        let mut cut = len - self.capacity;
-        let window_end = (cut + LINE_ALIGN_WINDOW).min(len);
-        if let Some(pos) = self.buf.range(cut..window_end).position(|&b| b == b'\n') {
-            cut += pos + 1;
-        }
-        // Never start the kept bytes inside a UTF-8 sequence.
-        while cut < len && self.buf[cut] & 0xC0 == 0x80 {
-            cut += 1;
-        }
+        let cut = self.clean_cut(self.buf.len() - self.capacity);
         for byte in self.buf.drain(..cut) {
             self.head_modes.feed_byte(byte);
         }
         self.start += cut as u64;
+    }
+
+    /// Moves index `cut` forward to a line start if one is near, and never leaves
+    /// it inside a UTF-8 sequence.
+    fn clean_cut(&self, mut cut: usize) -> usize {
+        let len = self.buf.len();
+        let window_end = (cut + LINE_ALIGN_WINDOW).min(len);
+        if let Some(pos) = self.buf.range(cut..window_end).position(|&b| b == b'\n') {
+            cut += pos + 1;
+        }
+        while cut < len && self.buf[cut] & 0xC0 == 0x80 {
+            cut += 1;
+        }
+        cut
+    }
+
+    /// Where to start a viewer that needs a fresh replay of at most `max` bytes:
+    /// the offset, and the escape sequences that recreate the modes in effect there.
+    pub fn replay_start(&self, max: usize) -> (u64, String) {
+        if self.buf.len() <= max {
+            return (self.start, self.head_modes.prelude());
+        }
+        let cut = self.clean_cut(self.buf.len() - max);
+        let mut modes = self.head_modes.clone();
+        for &byte in self.buf.range(..cut) {
+            modes.feed_byte(byte);
+        }
+        (self.start + cut as u64, modes.prelude())
     }
 
     /// Up to `max` bytes from absolute offset `from`, clamped to what is kept.
@@ -204,6 +227,7 @@ impl Scrollback {
     }
 
     /// Escape sequences that recreate the modes in effect at `start`.
+    #[cfg(test)]
     pub fn prelude(&self) -> String {
         self.head_modes.prelude()
     }
@@ -345,6 +369,9 @@ struct SessionState {
     terminated: bool,
     /// WebSocket viewers and the size each one would fit.
     viewers: HashMap<u64, Option<(u16, u16)>>,
+    /// Some viewer has been attached before, so terminal queries in the kept
+    /// output were already answered.
+    viewed: bool,
     /// Whose size the PTY has; the viewer that last typed or focused wins.
     size_owner: Option<u64>,
     /// An agent is working on a turn (between Start and Stop).
@@ -422,6 +449,7 @@ impl PtySession {
                 exited: false,
                 terminated: false,
                 viewers: HashMap::new(),
+                viewed: false,
                 size_owner: None,
                 agent_busy: false,
                 last_attention: None,
@@ -641,9 +669,14 @@ impl PtySession {
         Ok(())
     }
 
-    fn attach_viewer(&self, viewer: u64) {
-        self.lock().viewers.insert(viewer, None);
+    /// Returns whether the session had a viewer before this one.
+    fn attach_viewer(&self, viewer: u64) -> bool {
+        let mut st = self.lock();
+        st.viewers.insert(viewer, None);
+        let viewed = std::mem::replace(&mut st.viewed, true);
+        drop(st);
         self.bus.bump();
+        viewed
     }
 
     fn detach_viewer(&self, viewer: u64) {
@@ -776,16 +809,22 @@ fn state_message(st: &SessionState) -> Value {
 /// at, whether the viewer must reset, a mode prelude, and the current state),
 /// then raw output as binary frames, plus `state`, `reset`, `exit` and `hb` text
 /// messages. The viewer sends input as binary frames and `resize`/`focus` text
-/// messages. Reconnecting with `since=<offset>` resumes without gaps or repeats.
+/// messages. Reconnecting with `since=<offset>` resumes without gaps or repeats,
+/// unless the viewer is more than `REPLAY_BYTES` behind: then, like a new viewer,
+/// it starts over from the recent output. `replay_to` marks where old output ends;
+/// the viewer must not answer terminal queries before it (null: answer them all).
+/// To show older output, a viewer reconnects without `since` and with a larger
+/// `replay=<bytes>`; `history_start` tells it whether there is any.
 pub fn serve_terminal(
     conn: Arc<WsConn>,
     mut reader: WsReader,
     session: Arc<PtySession>,
     viewer: u64,
     since: Option<u64>,
+    replay: Option<usize>,
     instance: &str,
 ) {
-    session.attach_viewer(viewer);
+    let viewed_before = session.attach_viewer(viewer);
 
     let input_session = session.clone();
     let input_conn = conn.clone();
@@ -804,7 +843,7 @@ pub fn serve_terminal(
         input_session.wake();
     });
 
-    match stream_output(&conn, &session, since, instance) {
+    match stream_output(&conn, &session, since, replay, viewed_before, instance) {
         Ok(Some((code, reason))) => conn.close(code, reason),
         _ => conn.shutdown(),
     }
@@ -816,22 +855,30 @@ fn stream_output(
     conn: &WsConn,
     session: &PtySession,
     since: Option<u64>,
+    replay: Option<usize>,
+    viewed_before: bool,
     instance: &str,
 ) -> io::Result<Option<(u16, &'static str)>> {
     let (mut cursor, mut seen_meta, hello) = {
         let st = session.lock();
         let start = st.scrollback.start();
         let end = st.scrollback.end();
-        let resume = since.filter(|s| *s >= start && *s <= end);
-        let cursor = resume.unwrap_or(start);
+        let resume = since.filter(|s| *s >= start && *s <= end && end - *s <= REPLAY_BYTES as u64);
         let reset = resume.is_none();
+        let (cursor, prelude) = match resume {
+            Some(offset) => (offset, String::new()),
+            None => st.scrollback.replay_start(replay.unwrap_or(0).max(REPLAY_BYTES)),
+        };
         let hello = json!({
             "type": "hello",
             "instance": instance,
             "pty_id": session.id,
             "offset": cursor,
             "reset": reset,
-            "prelude": if reset { st.scrollback.prelude() } else { String::new() },
+            "prelude": prelude,
+            "history_start": start,
+            "history_bytes": SCROLLBACK_BYTES,
+            "replay_to": (reset && viewed_before).then_some(end),
             "exited": st.exited,
             "state": state_message(&st),
         });
@@ -855,14 +902,11 @@ fn stream_output(
                     finish = Some((CLOSE_TERMINATED, "session closed"));
                     break;
                 }
-                let start = st.scrollback.start();
-                if cursor < start {
+                if cursor < st.scrollback.start() {
                     // This viewer fell behind what is kept; start it over.
-                    texts.push(
-                        json!({ "type": "reset", "offset": start, "prelude": st.scrollback.prelude() })
-                            .to_string(),
-                    );
-                    cursor = start;
+                    let (offset, prelude) = st.scrollback.replay_start(REPLAY_BYTES);
+                    texts.push(json!({ "type": "reset", "offset": offset, "prelude": prelude }).to_string());
+                    cursor = offset;
                 }
                 if st.meta_version != seen_meta {
                     seen_meta = st.meta_version;
@@ -940,6 +984,21 @@ mod tests {
         assert!(kept.starts_with(b"line "), "kept output starts at a line: {:?}", &kept[..12]);
         assert_eq!(sb.prelude(), "\x1b[?1049h", "mode set in trimmed output is remembered");
         assert!(String::from_utf8_lossy(&kept).ends_with("line 0199\r\n"));
+    }
+
+    #[test]
+    fn replay_starts_near_the_end_with_the_modes_in_effect_there() {
+        let mut sb = Scrollback::new(100_000, 100);
+        sb.push(b"\x1b[?2004hintro\r\n");
+        assert_eq!(sb.replay_start(1000), (0, String::new()), "short output is replayed whole");
+        for i in 0..200 {
+            sb.push(format!("line {i:04}\r\n").as_bytes());
+        }
+        let (from, prelude) = sb.replay_start(1000);
+        assert!(sb.end() - from <= 1000);
+        assert!(sb.read_from(from, 5) == b"line ", "starts at a line");
+        assert_eq!(prelude, "\x1b[?2004h", "mode set in skipped output is kept");
+        assert_eq!(sb.start(), 0, "nothing is discarded");
     }
 
     #[test]

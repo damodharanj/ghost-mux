@@ -3,7 +3,9 @@
 // The server streams raw output as binary WebSocket frames and keeps a scrollback
 // ring addressed by byte offset. This view remembers the offset it has written up
 // to, so a reconnect (network change, phone screen lock, server hiccup) resumes
-// exactly where it stopped, and a fresh view replays the session's history.
+// exactly where it stopped. A fresh view, or one that is far behind, starts from
+// the session's recent output instead of its whole history; scrolling to the top
+// loads more of it.
 
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
@@ -36,6 +38,11 @@ const CLOSE_EXITED = 4000;
 const CLOSE_NOT_FOUND = 4404;
 const CLOSE_TERMINATED = 4410;
 const CLOSE_UNAUTHORIZED = 4401;
+
+// Answers xterm generates to a program's queries (cursor position, device
+// attributes, mode and colour reports), as opposed to typed input.
+// oxlint-disable-next-line no-control-regex
+const QUERY_REPLY = /^\u001b(?:\[[?>=]?[\d;]*(?:[Rcnt]|\$y)|[P\]])/;
 
 const encoder = new TextEncoder();
 const liveSessions = new Set();
@@ -205,6 +212,12 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
 
   let ws = null;
   let offset = null; // absolute offset just past the last byte written to `term`
+  let replayTo = null; // output before this offset is old: its queries were answered already
+  // Older output is loaded when the user scrolls to the top. xterm can't insert
+  // lines above, so the view is rebuilt from a longer replay and scrolled back.
+  let heldFrom = null; // offset of the oldest output in `term`
+  let history = null; // { start, bytes }: what the server keeps
+  let loading = null; // { replay, fromBottom } while older output is being loaded
   let instance = null;
   let endedReason = null; // 'exited' | 'closed' | 'not_found'
   let disposed = false;
@@ -249,6 +262,7 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
     if (userIsScrolling()) {
       following = atBottom();
       updateJump();
+      loadOlder();
     } else {
       keepFollowing();
     }
@@ -259,7 +273,10 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
     markUserScroll();
   };
   term.element?.querySelector('.xterm-viewport')?.addEventListener('scroll', onViewportScroll, { passive: true });
-  container.addEventListener('wheel', markUserScroll, { capture: true, passive: true });
+  container.addEventListener('wheel', (e) => {
+    markUserScroll();
+    if (e.deltaY < 0) loadOlder();
+  }, { capture: true, passive: true });
   // Only a press on the scrollbar scrolls; a click in the text just focuses
   // (and may take over the size, which reflows).
   container.addEventListener('pointerdown', (e) => {
@@ -273,6 +290,34 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
     if (e.shiftKey && ['PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) markUserScroll();
   }, { capture: true });
   term.onWriteParsed(keepFollowing);
+
+  const loadOlder = () => {
+    const buffer = term.buffer.active;
+    if (loading || replayTo !== null || offset === null || !history || endedReason) return;
+    if (buffer.type !== 'normal' || buffer.viewportY > 0 || ws?.readyState !== WebSocket.OPEN) return;
+    // Nothing older on the server, or no room for it here.
+    if (heldFrom <= Math.max(history.start, offset - history.bytes)) return;
+    if (buffer.baseY >= term.options.scrollback) return;
+    loading = { replay: (offset - heldFrom) * 2, fromBottom: buffer.baseY - buffer.viewportY };
+    container.classList.add('loading-history');
+    offset = null;
+    reconnect();
+    setStatus('Loading earlier output…');
+  };
+
+  // The replay has been drawn: go back to the line the user was looking at.
+  const finishLoading = () => {
+    if (!loading) return;
+    const { fromBottom } = loading;
+    loading = null;
+    container.classList.remove('loading-history');
+    setStatus(null);
+    if (fromBottom !== null) {
+      following = fromBottom === 0;
+      term.scrollToLine(Math.max(0, term.buffer.active.baseY - fromBottom));
+    }
+    updateJump();
+  };
 
   const send = (payload) => {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -340,6 +385,7 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
   const end = (reason) => {
     if (endedReason) return;
     endedReason = reason;
+    finishLoading();
     clearTimeout(retryTimer);
     clearTimeout(staleTimer);
     liveSessions.delete(api);
@@ -359,8 +405,14 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
         if (msg.reset || (instance !== null && msg.instance !== instance)) startOver(msg.prelude);
         instance = msg.instance;
         offset = msg.offset;
+        history = { start: msg.history_start, bytes: msg.history_bytes };
+        if (msg.reset) {
+          heldFrom = offset;
+          replayTo = msg.replay_to > offset ? msg.replay_to : null;
+        }
         retryDelay = 250;
-        setStatus(null);
+        setStatus(loading ? 'Loading earlier output…' : null);
+        if (replayTo === null) finishLoading();
         applyState(msg.state);
         fit(inUse());
         break;
@@ -372,6 +424,7 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
         // This view fell behind what the server keeps.
         startOver(msg.prelude);
         offset = msg.offset;
+        heldFrom = offset;
         break;
       case 'exit':
         end('exited');
@@ -394,6 +447,7 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
     clearTimeout(retryTimer);
     let url = `${wsBaseUrl(api.serverUrl)}/ws?pty_id=${encodeURIComponent(ptyId)}`;
     if (offset !== null) url += `&since=${offset}`;
+    else if (loading) url += `&replay=${loading.replay}`;
     const socket = new WebSocket(url);
     socket.binaryType = 'arraybuffer';
     ws = socket;
@@ -417,8 +471,13 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
         return;
       }
       const bytes = new Uint8Array(event.data);
-      term.write(bytes);
       if (offset !== null) offset += bytes.byteLength;
+      const parsedTo = offset;
+      term.write(bytes, () => {
+        if (replayTo === null || parsedTo < replayTo) return;
+        replayTo = null;
+        finishLoading();
+      });
     };
     socket.onclose = (event) => {
       if (ws !== socket) return;
@@ -478,7 +537,10 @@ export function createTerminalSession({ ptyId, serverUrl, onPtyEvent }) {
   };
 
   term.onData((data) => {
+    // Answering a replayed query would type the answer into the running program.
+    if (replayTo !== null && QUERY_REPLY.test(data)) return;
     following = true;
+    if (loading) loading.fromBottom = null; // typing returns to the newest output
     sendInput(api.transformInput ? api.transformInput(data) : data);
   });
   // Mouse reports in legacy encodings are raw bytes, not UTF-8 text.

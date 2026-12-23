@@ -1230,11 +1230,12 @@ fn handle_connection(mut stream: TcpStream, server_state: Arc<ServerState>) {
 
             let pty_id = query_param(&path, "pty_id");
             let since = query_param(&path, "since").and_then(|s| s.parse::<u64>().ok());
+            let replay = query_param(&path, "replay").and_then(|s| s.parse::<usize>().ok());
             match pty_id.as_deref().and_then(|id| server_state.session(id)) {
                 Some(session) => {
                     let viewer = server_state.next_viewer_id.fetch_add(1, Ordering::SeqCst);
                     let instance = server_state.instance.clone();
-                    sessions::serve_terminal(conn, ws_reader, session, viewer, since, &instance);
+                    sessions::serve_terminal(conn, ws_reader, session, viewer, since, replay, &instance);
                 }
                 None => {
                     let _ = conn.send_text(r#"{"type":"error","code":"not_found"}"#);
@@ -2196,6 +2197,34 @@ mod tests {
         let hello = stale.recv_json();
         assert_eq!(hello["reset"], true);
         assert_eq!(hello["offset"], 0);
+
+        post_rpc(port, "pty.close", serde_json::json!({ "pty_id": pty_id }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_viewer_gets_recent_output_and_older_output_on_request() {
+        let port = spawn_test_server();
+        let pty_id = spawn_sh(port, 80, 24);
+        let mut first = TestWs::connect(port, &format!("/ws?pty_id={pty_id}"));
+        assert!(first.recv_json()["replay_to"].is_null(), "the first viewer answers queries");
+        first.send_input("seq 1 60000; echo all-$((1+1))\n");
+        let (_, end) = first.output_until("all-2");
+        assert!(end > 2 * sessions::REPLAY_BYTES as u64);
+
+        let held = |query: &str| {
+            let hello = TestWs::connect(port, &format!("/ws?pty_id={pty_id}{query}")).recv_json();
+            assert_eq!(hello["reset"], true);
+            assert_eq!(hello["history_start"], 0);
+            hello["replay_to"].as_u64().unwrap() - hello["offset"].as_u64().unwrap()
+        };
+        let recent = held("");
+        assert!(recent <= sessions::REPLAY_BYTES as u64);
+        let more = held(&format!("&replay={}", 2 * sessions::REPLAY_BYTES));
+        assert!(more > recent && more <= 2 * sessions::REPLAY_BYTES as u64);
+        assert!(held("&replay=99999999") >= end, "everything kept can be requested");
+        // A viewer too far behind starts over from the recent output.
+        assert!(held("&since=0") <= sessions::REPLAY_BYTES as u64);
 
         post_rpc(port, "pty.close", serde_json::json!({ "pty_id": pty_id }));
     }

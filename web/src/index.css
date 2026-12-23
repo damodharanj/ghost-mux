@@ -812,6 +812,11 @@ body, html {
     border-color: rgba(229, 103, 94, 0.35);
 }
 
+/* Older output is being replayed: hide the fast-forward, but keep keyboard focus. */
+.terminal-container.loading-history .xterm-screen {
+    opacity: 0;
+}
+
 .terminal-status[hidden],
 .terminal-jump[hidden] {
     display: none;
